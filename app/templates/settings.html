@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% set tab = 'settings' %}
+{% block title %}{{ c.name }} settings · Swarm Builder{% endblock %}
+{% block body %}
+{% include "_client_nav.html" %}
+
+<div class="cols">
+<section class="card">
+  <h2>Client &amp; SSH</h2>
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>Name <input name="name" value="{{ c.name }}" required></label>
+    <label>Notes <textarea name="notes" rows="2">{{ c.notes }}</textarea></label>
+    <div class="row">
+      <label>SSH user <input name="ssh_user" value="{{ c.ssh_user }}"></label>
+      <label>Port <input name="ssh_port" type="number" value="{{ c.ssh_port }}" min="1" max="65535"></label>
+    </div>
+    <label>Auth
+      <select name="ssh_auth">
+        <option value="key" {{ 'selected' if c.ssh_auth == 'key' }}>Private key</option>
+        <option value="password" {{ 'selected' if c.ssh_auth == 'password' }}>Password</option>
+      </select>
+    </label>
+    <label>Private key or password
+      <textarea name="ssh_secret" rows="4" placeholder="{{ 'Stored, encrypted. Leave empty to keep it.' if c.ssh_secret_enc else 'Paste an unencrypted ed25519/rsa private key, or a password' }}" autocomplete="off"></textarea>
+    </label>
+    <label class="check"><input type="checkbox" name="use_sudo" {{ 'checked' if c.use_sudo }}> Use <code>sudo -n</code> (user needs passwordless sudo)</label>
+    <button class="btn primary">Save</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Hosts</h2>
+  <p class="muted">Order matters: the first manager becomes the swarm leader, the first brick host runs Gluster peer probes.</p>
+  <table>
+    <thead><tr><th>Name</th><th>IP</th><th>Role</th><th>Brick</th><th>Host key</th><th></th></tr></thead>
+    <tbody>
+    {% for h in hosts %}
+      <tr>
+        <td>{{ h.name }}</td>
+        <td><code>{{ h.ip }}</code></td>
+        <td><select name="role" form="h{{ h.id }}">
+          <option value="manager" {{ 'selected' if h.role == 'manager' }}>manager</option>
+          <option value="worker" {{ 'selected' if h.role == 'worker' }}>worker</option>
+        </select></td>
+        <td><input type="checkbox" name="gluster" form="h{{ h.id }}" {{ 'checked' if h.gluster }}></td>
+        <td class="muted small">{{ 'pinned' if h.host_key else 'not yet' }}</td>
+        <td class="actions">
+          <form method="post" id="h{{ h.id }}" action="{{ url_for('main.host_update', cid=c.id, hid=h.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="btn small" name="action" value="save">Save</button>
+          {% if h.host_key %}<button class="btn small" name="action" value="forget_key">Forget key</button>{% endif %}
+          <button class="btn small danger" name="action" value="delete">Remove</button>
+          </form>
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="muted">No hosts yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <form method="post" action="{{ url_for('main.host_add', cid=c.id) }}" class="row wrap addhost">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input name="name" placeholder="SWARM-01" required>
+    <input name="ip" placeholder="10.40.45.200" required>
+    <select name="role"><option value="manager">manager</option><option value="worker">worker</option></select>
+    <label class="check"><input type="checkbox" name="gluster" checked> Gluster brick</label>
+    <button class="btn primary">Add host</button>
+  </form>
+</section>
+</div>
+
+<section class="card dangerzone">
+  <h2>Danger zone</h2>
+  <form method="post" action="{{ url_for('main.client_delete', cid=c.id) }}" class="row wrap">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input name="confirm" placeholder="Type {{ c.name }} to delete">
+    <button class="btn danger">Delete client</button>
+    <span class="muted small">Only removes it from this app. Your servers keep living, for now.</span>
+  </form>
+</section>
+{% endblock %}

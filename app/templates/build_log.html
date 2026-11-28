@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% set tab = 'build' %}
+{% block body %}
+{% include "_client_nav.html" %}
+<section class="card">
+  <div class="row between">
+    <h2>Build #{{ b.id }}</h2>
+    <span id="st" class="pill">{{ b.status }}</span>
+  </div>
+  <pre id="log" class="log">{{ b.log }}</pre>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+  const url = "{{ url_for('main.api_build', cid=c.id, bid=b.id) }}";
+  const log = document.getElementById("log"), st = document.getElementById("st");
+  function tick() {
+    fetch(url, {credentials: "same-origin"}).then(r => r.json()).then(d => {
+      const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
+      log.textContent = d.log;
+      if (atBottom) log.scrollTop = log.scrollHeight;
+      st.textContent = d.status;
+      st.className = "pill " + (d.status === "ok" ? "ok" : d.status === "running" ? "warn" : "down");
+      if (d.status === "running") setTimeout(tick, 1500);
+    }).catch(() => setTimeout(tick, 5000));
+  }
+  tick();
+})();
+</script>
+{% endblock %}

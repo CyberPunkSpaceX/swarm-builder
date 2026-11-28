@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% set tab = 'build' %}
+{% block title %}Build {{ c.name }} · Swarm Builder{% endblock %}
+{% block body %}
+{% include "_client_nav.html" %}
+{% set g = cfg.gluster %}{% set k = cfg.keepalived %}
+
+<section class="card ha">
+  <h2>HA report card</h2>
+  {% if not hosts %}<p class="muted">Add hosts first, then I'll judge your life choices.</p>{% endif %}
+  <ul class="ha-list">
+  {% for level, text in ha %}<li class="{{ level }}"><span class="dot {{ level }}"></span>{{ text }}</li>{% endfor %}
+  </ul>
+</section>
+
+<form method="post" class="wizard">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+<section class="card">
+  <h2>1. Swarm</h2>
+  <p class="muted">{{ hosts|selectattr('role','equalto','manager')|list|length }} managers,
+     {{ hosts|selectattr('role','equalto','worker')|list|length }} workers.
+     Change roles under <a href="{{ url_for('main.client_settings', cid=c.id) }}">Hosts &amp; SSH</a>.</p>
+  <label class="check"><input type="checkbox" name="install_docker" {{ 'checked' if cfg.install_docker }}> Install Docker Engine if missing (get.docker.com)</label>
+  <label>Default address pool (optional) <input name="default_addr_pool" value="{{ cfg.default_addr_pool }}" placeholder="10.20.0.0/16"></label>
+</section>
+
+<section class="card">
+  <h2>2. Networks</h2>
+  <label>Overlay networks, one per line: <code>name[, subnet][, encrypted][, noattach]</code>
+    <textarea name="networks" rows="3" placeholder="proxy&#10;backend, 10.30.0.0/24, encrypted">{% for n in cfg.networks %}{{ n.name }}{% if n.subnet %}, {{ n.subnet }}{% endif %}{% if n.encrypted %}, encrypted{% endif %}{% if not n.attachable %}, noattach{% endif %}
+{% endfor %}</textarea></label>
+  <label>Macvlan networks, one per line: <code>name, parent, subnet, gateway, ip-range</code>
+    <textarea name="macvlans" rows="2" placeholder="lan30, eth0.30, 10.40.30.0/24, 10.40.30.1, 10.40.30.128/25">{% for m in cfg.macvlans %}{{ m.name }}, {{ m.parent }}, {{ m.subnet }}, {{ m.gateway }}, {{ m.ip_range }}
+{% endfor %}</textarea></label>
+  <p class="muted small">Containers get real LAN IPs. The IP range is split evenly per host so nodes never hand out the same address.
+     A dotted parent like <code>eth0.30</code> creates the VLAN sub-interface for you. Heads up: hosts can't talk to their own macvlan containers (kernel rule, not mine).</p>
+  <label>VRFs, one per line: <code>name, table, interface interface…</code>
+    <textarea name="vrfs" rows="2" placeholder="vrf-storage, 100, eth1">{% for v in cfg.vrfs %}{{ v.name }}, {{ v.table }}, {{ v.interfaces|join(' ') }}
+{% endfor %}</textarea></label>
+  <p class="muted small">Persisted as a systemd unit per VRF. Do <b>not</b> put the interface you SSH in on into a VRF unless you enjoy driving to the server room.</p>
+</section>
+
+<section class="card">
+  <h2>3. GlusterFS</h2>
+  <label class="check"><input type="checkbox" name="g_enabled" {{ 'checked' if g.enabled }}> Build a Gluster volume on the brick hosts
+    ({{ hosts|selectattr('gluster')|list|length }} marked)</label>
+  <div class="row wrap">
+    <label>Volume <input name="g_volume" value="{{ g.volume }}"></label>
+    <label>Type
+      <select name="g_type">
+        {% for t in ['replica','disperse','distributed'] %}<option {{ 'selected' if g.type == t }}>{{ t }}</option>{% endfor %}
+      </select></label>
+    <label>Replica <input name="g_replica" type="number" min="2" value="{{ g.replica }}"></label>
+    <label>Disperse redundancy <input name="g_redundancy" type="number" min="1" value="{{ g.redundancy }}"></label>
+  </div>
+  <label class="check"><input type="checkbox" name="g_arbiter" {{ 'checked' if g.arbiter }}> Arbiter (replica 3 arbiter 1: two data copies + a tiny tie-breaker)</label>
+  <div class="row wrap">
+    <label>Brick root <input name="g_brick_root" value="{{ g.brick_root }}"></label>
+    <label>Mount point <input name="g_mount_point" value="{{ g.mount_point }}"></label>
+  </div>
+  <label class="check"><input type="checkbox" name="g_install" {{ 'checked' if g.install }}> Install glusterfs-server (apt)</label>
+  <label class="check"><input type="checkbox" name="g_force" {{ 'checked' if g.force }}> Allow bricks on the root disk (<code>force</code>)</label>
+</section>
+
+<section class="card">
+  <h2>4. HA: VRRP virtual IP</h2>
+  <label class="check"><input type="checkbox" name="k_enabled" {{ 'checked' if k.enabled }}> Run Keepalived on the managers</label>
+  <div class="row wrap">
+    <label>VIP <input name="k_vip" value="{{ k.vip }}" placeholder="10.40.45.210"></label>
+    <label>Interface <input name="k_interface" value="{{ k.interface }}"></label>
+    <label>Router ID <input name="k_router_id" type="number" min="1" max="255" value="{{ k.router_id }}"></label>
+    <label>VIP follows container <input name="k_track" value="{{ k.track_container }}" placeholder="npm_app"></label>
+  </div>
+  <p class="muted small">Unicast VRRP between managers. A node running the tracked container gets +60 priority, so the VIP follows your proxy instead of camping on a dead box.</p>
+</section>
+
+<section class="card">
+  <h2>5. Add-ons</h2>
+  {% for key, (title, blurb, _s) in catalog.items() %}
+  <label class="check"><input type="checkbox" name="a_{{ key }}" {{ 'checked' if cfg.addons[key] }}> <b>{{ title }}</b> <span class="muted small">{{ blurb }}</span></label>
+  {% endfor %}
+  <p class="muted small">NPM and Portainer keep data on the Gluster mount so they can float between managers. Back them up anyway; Gluster is redundancy, not a backup.</p>
+</section>
+
+<button class="btn primary big">Save options &amp; refresh dry run</button>
+</form>
+
+<section class="card" id="plan">
+  <h2>Dry run</h2>
+  {% if errors %}
+    <ul class="errors">{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>
+  {% else %}
+    <p class="muted">{{ plan|length }} steps. Steps already done get skipped automatically, so re-running is safe. Join tokens show as placeholders and stay out of the log.</p>
+    <ol class="plan">
+    {% for s in plan %}
+      <li><div class="row between"><b>{{ s.title }}</b><span class="pill">{{ s.host.name }} · {{ s.host.ip }}</span></div>
+        <pre>{{ s.cmd }}</pre>
+        {% if s.skip_if %}<div class="muted small">skipped if: <code>{{ s.skip_if }}</code></div>{% endif %}
+      </li>
+    {% endfor %}
+    </ol>
+    <form method="post" action="{{ url_for('main.build_run', cid=c.id) }}" class="row wrap runbox">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input name="confirm" placeholder="Type {{ c.name }} to confirm" required>
+      <button class="btn danger big" {{ 'disabled' if running }}>{{ 'Build running…' if running else 'Run build for real' }}</button>
+    </form>
+  {% endif %}
+</section>
+
+{% if builds %}
+<section class="card">
+  <h2>Previous builds</h2>
+  <table><tbody>
+  {% for b in builds %}
+    <tr><td><a href="{{ url_for('main.build_log', cid=c.id, bid=b.id) }}">#{{ b.id }}</a></td>
+        <td>{{ b.started_at }} UTC</td><td><span class="pill {{ 'ok' if b.status == 'ok' else ('warn' if b.status == 'running' else 'down') }}">{{ b.status }}</span></td></tr>
+  {% endfor %}
+  </tbody></table>
+</section>
+{% endif %}
+{% endblock %}
