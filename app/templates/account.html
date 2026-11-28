@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Account</h1>
+<form method="post" class="card narrow">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label>Current password <input name="current" type="password" autocomplete="current-password" required></label>
+  <label>New password (12+ chars) <input name="new" type="password" autocomplete="new-password" minlength="12" required></label>
+  <button class="btn primary">Change password</button>
+</form>
+{% endblock %}

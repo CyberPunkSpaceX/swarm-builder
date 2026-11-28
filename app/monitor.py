@@ -1,0 +1,276 @@
+"""Background poller: SSH to every host, collect swarm / gluster / host health, cache it."""
+import json
+import shlex
+import threading
+import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+
+from . import crypto, db, ssh
+
+_cache = {}          # client_id -> status dict
+_cache_lock = threading.Lock()
+
+HOST_CMD = (
+    "echo LOAD $(cut -d' ' -f1-3 /proc/loadavg); echo CPUS $(nproc); "
+    "free -b | awk '/^Mem:/{print \"MEM\",$2,$7}'; "
+    "df -B1 --output=size,avail / | tail -1 | awk '{print \"DISK\",$1,$2}'; "
+    "echo UP $(cut -d. -f1 /proc/uptime); "
+    "echo SWARM $(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null || echo none); "
+    "(mountpoint -q __MP__ && echo MOUNT yes || echo MOUNT no); "
+    "(systemctl is-active glusterd 2>/dev/null | sed 's/^/GLUSTERD /' || true); "
+    "(systemctl is-active keepalived 2>/dev/null | sed 's/^/KEEPALIVED /' || true); "
+    "ip -4 -o addr show | awk '{print \"ADDR\",$4}'"
+)
+
+
+def parse_host(out):
+    r = {"addrs": []}
+    for line in out.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        k, v = parts[0], parts[1:]
+        try:
+            if k == "LOAD":
+                r["load"] = [float(x) for x in v]
+            elif k == "CPUS":
+                r["cpus"] = int(v[0])
+            elif k == "MEM":
+                total, avail = int(v[0]), int(v[1])
+                r["mem_total"], r["mem_used_pct"] = total, round(100 * (total - avail) / total, 1)
+            elif k == "DISK":
+                size, avail = int(v[0]), int(v[1])
+                r["disk_total"], r["disk_used_pct"] = size, round(100 * (size - avail) / size, 1)
+            elif k == "UP":
+                r["uptime_s"] = int(v[0])
+            elif k == "SWARM":
+                r["swarm"] = v[0] if v else "none"
+            elif k == "MOUNT":
+                r["gluster_mounted"] = v[0] == "yes"
+            elif k == "GLUSTERD":
+                r["glusterd"] = v[0]
+            elif k == "KEEPALIVED":
+                r["keepalived"] = v[0]
+            elif k == "ADDR":
+                r["addrs"].append(v[0].split("/")[0])
+        except (ValueError, IndexError, ZeroDivisionError):
+            continue
+    return r
+
+
+def parse_json_lines(out):
+    rows = []
+    for line in out.splitlines():
+        line = line.strip()
+        if line:
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+    return rows
+
+
+def _xml(out):
+    try:
+        root = ET.fromstring(out.strip())
+    except ET.ParseError:
+        return None
+    return root
+
+
+def parse_peers(out):
+    root = _xml(out)
+    if root is None:
+        return []
+    return [{"hostname": p.findtext("hostname"),
+             "connected": p.findtext("connected") == "1",
+             "state": p.findtext("stateStr")}
+            for p in root.iter("peer")]
+
+
+def parse_volinfo(out):
+    root = _xml(out)
+    if root is None:
+        return []
+    vols = []
+    for v in root.iter("volume"):
+        if v.findtext("name") is None:
+            continue
+        vols.append({"name": v.findtext("name"), "status": v.findtext("statusStr"),
+                     "type": v.findtext("typeStr"),
+                     "bricks": [b.findtext("name") or (b.text or "").strip()
+                                for b in v.iter("brick")]})
+    return vols
+
+
+def parse_volstatus(out):
+    """-> {volname: [{"brick": "ip:/path", "online": bool}]}"""
+    root = _xml(out)
+    if root is None:
+        return {}
+    res = {}
+    for v in root.iter("volume"):
+        name = v.findtext("volName")
+        if not name:
+            continue
+        nodes = []
+        for n in v.iter("node"):
+            path = n.findtext("path") or ""
+            if not path.startswith("/"):
+                continue  # self-heal daemon etc.
+            nodes.append({"brick": f"{n.findtext('hostname')}:{path}",
+                          "online": n.findtext("status") == "1"})
+        res[name] = nodes
+    return res
+
+
+def parse_heal(out):
+    total = 0
+    for line in out.splitlines():
+        if line.startswith("Number of entries:"):
+            try:
+                total += int(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+    return total
+
+
+def collect(client, hosts, cfg, secret, pin_cb=None):
+    mp = cfg["gluster"]["mount_point"]
+    result = {"ts": time.time(), "hosts": {}, "swarm": {}, "gluster": {}, "vip": None}
+
+    def one(h):
+        info = {"reachable": False}
+        try:
+            with ssh.open_for(client, h, secret, timeout=5) as s:
+                if s.new_host_key and pin_cb:
+                    pin_cb(h["id"], s.new_host_key)
+                code, out, err = s.run(HOST_CMD.replace("__MP__", shlex.quote(mp)), timeout=20)
+                info.update(parse_host(out))
+                info["reachable"] = True
+                extra = {}
+                if h["role"] == "manager" and info.get("swarm") == "active":
+                    _, nodes, _ = s.run("docker node ls --format '{{json .}}'", timeout=20)
+                    _, svcs, _ = s.run("docker service ls --format '{{json .}}'", timeout=20)
+                    extra["nodes"] = parse_json_lines(nodes)
+                    extra["services"] = parse_json_lines(svcs)
+                if h["gluster"] and info.get("glusterd") == "active":
+                    _, peers, _ = s.run("gluster peer status --xml", timeout=20)
+                    _, vinfo, _ = s.run("gluster volume info --xml", timeout=20)
+                    _, vstat, _ = s.run("gluster volume status all --xml", timeout=30)
+                    extra["peers"] = parse_peers(peers)
+                    extra["volumes"] = parse_volinfo(vinfo)
+                    extra["volstatus"] = parse_volstatus(vstat)
+                    vol = cfg["gluster"]["volume"]
+                    if any(v["name"] == vol for v in extra["volumes"]):
+                        _, heal, _ = s.run(f"gluster volume heal {vol} info", timeout=30)
+                        extra["heal_pending"] = parse_heal(heal)
+                info["_extra"] = extra
+        except Exception as e:  # noqa: BLE001
+            info["error"] = f"{type(e).__name__}: {e}"[:200]
+        return h, info
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(one, hosts))
+
+    for h, info in results:
+        extra = info.pop("_extra", {})
+        result["hosts"][h["id"]] = info
+        # first manager that answers is our source of truth for the swarm
+        if "nodes" in extra and not result["swarm"]:
+            result["swarm"] = {"nodes": extra["nodes"], "services": extra["services"],
+                               "source": h["name"]}
+        if "volumes" in extra and not result["gluster"]:
+            result["gluster"] = {k: extra.get(k) for k in
+                                 ("peers", "volumes", "volstatus", "heal_pending")}
+            result["gluster"]["source"] = h["name"]
+        vip = cfg["keepalived"]["vip"]
+        if vip and vip in info.get("addrs", []):
+            result["vip"] = h["name"]
+    return result
+
+
+def summarize(status, hosts, cfg):
+    """Traffic-light summary for the dashboard and client list."""
+    if not status:
+        return {"overall": "unknown", "swarm": "unknown", "gluster": "unknown", "hosts": "unknown"}
+    hs = status["hosts"]
+    up = sum(1 for h in hosts if hs.get(h["id"], {}).get("reachable"))
+    host_state = "ok" if up == len(hosts) else ("down" if up == 0 else "warn")
+
+    nodes = status.get("swarm", {}).get("nodes") or []
+    if not nodes:
+        swarm_state = "down"
+    else:
+        bad = [n for n in nodes if n.get("Status") != "Ready"
+               or n.get("ManagerStatus") == "Unreachable"]
+        swarm_state = "ok" if not bad else "warn"
+
+    if not cfg["gluster"]["enabled"]:
+        gl_state = "off"
+    else:
+        gl = status.get("gluster") or {}
+        vol = cfg["gluster"]["volume"]
+        bricks = (gl.get("volstatus") or {}).get(vol, [])
+        peers = gl.get("peers") or []
+        if not bricks:
+            gl_state = "down"
+        elif all(b["online"] for b in bricks) and all(p["connected"] for p in peers) \
+                and not gl.get("heal_pending"):
+            gl_state = "ok"
+        else:
+            gl_state = "warn"
+    states = [host_state, swarm_state] + ([gl_state] if gl_state != "off" else [])
+    overall = "down" if "down" in states else ("warn" if "warn" in states else "ok")
+    return {"overall": overall, "swarm": swarm_state, "gluster": gl_state, "hosts": host_state}
+
+
+def get(client_id):
+    with _cache_lock:
+        return _cache.get(client_id)
+
+
+def poll_client(db_path, client_id):
+    conn = db.connect(db_path)
+    try:
+        client = conn.execute("SELECT * FROM clients WHERE id=?", (client_id,)).fetchone()
+        if client is None:
+            return None
+        hosts = conn.execute("SELECT * FROM hosts WHERE client_id=? ORDER BY position, id",
+                             (client_id,)).fetchall()
+        if not hosts or not client["ssh_secret_enc"]:
+            return None
+        cfg = db.client_config(client)
+        secret = crypto.decrypt(client["ssh_secret_enc"])
+        pins = []
+        status = collect(client, hosts, cfg, secret, pin_cb=lambda hid, k: pins.append((k, hid)))
+        for k, hid in pins:
+            conn.execute("UPDATE hosts SET host_key=? WHERE id=? AND host_key=''", (k, hid))
+        conn.commit()
+        with _cache_lock:
+            _cache[client_id] = status
+        return status
+    finally:
+        conn.close()
+
+
+def start_poller(db_path, interval):
+    def loop():
+        while True:
+            try:
+                conn = db.connect(db_path)
+                ids = [r["id"] for r in conn.execute("SELECT id FROM clients")]
+                conn.close()
+                for cid in ids:
+                    try:
+                        poll_client(db_path, cid)
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(interval)
+
+    t = threading.Thread(target=loop, daemon=True, name="poller")
+    t.start()
+    return t

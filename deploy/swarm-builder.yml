@@ -1,0 +1,41 @@
+# Swarm stack for the Swarm Builder app itself.
+# SQLite lives on a local volume (never Gluster), so the service is pinned to one node.
+# Secrets are created once on a manager; see README "Deploy".
+version: "3.8"
+
+services:
+  app:
+    image: ghcr.io/cyberpunkspacex/swarm-builder:latest
+    ports:
+      - "8089:8000"
+    environment:
+      DATA_DIR: /data
+      MASTER_KEY_FILE: /run/secrets/swarmbuilder_master_key
+      SECRET_KEY_FILE: /run/secrets/swarmbuilder_flask_secret
+      ADMIN_PASSWORD_FILE: /run/secrets/swarmbuilder_admin_password
+      POLL_INTERVAL: "30"
+      COOKIE_SECURE: "1"
+    secrets:
+      - swarmbuilder_master_key
+      - swarmbuilder_flask_secret
+      - swarmbuilder_admin_password
+    volumes:
+      - swarmbuilder_data:/data
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == SWARM-01
+      restart_policy:
+        condition: any
+
+volumes:
+  swarmbuilder_data:
+
+secrets:
+  swarmbuilder_master_key:
+    external: true
+  swarmbuilder_flask_secret:
+    external: true
+  swarmbuilder_admin_password:
+    external: true

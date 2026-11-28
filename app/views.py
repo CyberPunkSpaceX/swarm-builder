@@ -1,0 +1,362 @@
+import functools
+import json
+import threading
+import time
+
+from flask import (Blueprint, abort, current_app, flash, jsonify, redirect, render_template,
+                   request, session, url_for)
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from . import addons, builder, crypto, monitor
+from .db import client_config, get_db
+
+bp = Blueprint("main", __name__)
+
+_fails = {}
+_fails_lock = threading.Lock()
+
+
+def login_required(view):
+    @functools.wraps(view)
+    def wrapped(*a, **kw):
+        if not session.get("uid"):
+            return redirect(url_for("main.login", next=request.path))
+        return view(*a, **kw)
+    return wrapped
+
+
+def _client(cid):
+    row = get_db().execute("SELECT * FROM clients WHERE id=?", (cid,)).fetchone()
+    if row is None:
+        abort(404)
+    return row
+
+
+def _hosts(cid):
+    return get_db().execute("SELECT * FROM hosts WHERE client_id=? ORDER BY position, id",
+                            (cid,)).fetchall()
+
+
+# ------------------------------------------------------------------ auth
+
+@bp.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        ip = request.headers.get("X-Real-IP") or request.remote_addr
+        with _fails_lock:
+            n, until = _fails.get(ip, (0, 0))
+        if until > time.time():
+            flash("Too many tries. Take five minutes and a deep breath.", "error")
+            return render_template("login.html"), 429
+        user = get_db().execute("SELECT * FROM users WHERE username=?",
+                                (request.form.get("username", ""),)).fetchone()
+        if user and check_password_hash(user["password_hash"], request.form.get("password", "")):
+            with _fails_lock:
+                _fails.pop(ip, None)
+            session.clear()
+            session["uid"] = user["id"]
+            session["user"] = user["username"]
+            nxt = request.args.get("next", "")
+            return redirect(nxt if nxt.startswith("/") and not nxt.startswith("//")
+                            else url_for("main.clients"))
+        with _fails_lock:
+            n += 1
+            _fails[ip] = (n, time.time() + 300 if n >= 5 else 0)
+        flash("Nope. Wrong username or password.", "error")
+    return render_template("login.html")
+
+
+@bp.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return redirect(url_for("main.login"))
+
+
+@bp.route("/account", methods=["GET", "POST"])
+@login_required
+def account():
+    if request.method == "POST":
+        db = get_db()
+        user = db.execute("SELECT * FROM users WHERE id=?", (session["uid"],)).fetchone()
+        new = request.form.get("new", "")
+        if not check_password_hash(user["password_hash"], request.form.get("current", "")):
+            flash("Current password is wrong.", "error")
+        elif len(new) < 12:
+            flash("New password needs at least 12 characters.", "error")
+        else:
+            db.execute("UPDATE users SET password_hash=? WHERE id=?",
+                       (generate_password_hash(new), user["id"]))
+            db.commit()
+            flash("Password changed.", "ok")
+    return render_template("account.html")
+
+
+# ------------------------------------------------------------------ clients
+
+@bp.route("/")
+def index():
+    return redirect(url_for("main.clients"))
+
+
+@bp.route("/clients", methods=["GET", "POST"])
+@login_required
+def clients():
+    db = get_db()
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        if not name:
+            flash("A client needs a name. Even the bad ones.", "error")
+        else:
+            try:
+                cur = db.execute("INSERT INTO clients (name, notes) VALUES (?, ?)",
+                                 (name, request.form.get("notes", "").strip()))
+                db.commit()
+                return redirect(url_for("main.client_settings", cid=cur.lastrowid))
+            except Exception:  # noqa: BLE001 - unique constraint
+                flash("A client with that name already exists.", "error")
+    rows = []
+    for c in db.execute("SELECT * FROM clients ORDER BY name"):
+        hosts = _hosts(c["id"])
+        cfg = client_config(c)
+        rows.append({"c": c, "hosts": len(hosts),
+                     "summary": monitor.summarize(monitor.get(c["id"]), hosts, cfg)})
+    return render_template("clients.html", rows=rows)
+
+
+@bp.route("/clients/<int:cid>")
+@login_required
+def dashboard(cid):
+    c = _client(cid)
+    return render_template("dashboard.html", c=c, cfg=client_config(c), hosts=_hosts(cid))
+
+
+@bp.route("/clients/<int:cid>/settings", methods=["GET", "POST"])
+@login_required
+def client_settings(cid):
+    c = _client(cid)
+    db = get_db()
+    if request.method == "POST":
+        f = request.form
+        secret_enc = c["ssh_secret_enc"]
+        if f.get("ssh_secret", "").strip():
+            secret_enc = crypto.encrypt(f["ssh_secret"].strip() + ("\n" if f.get("ssh_auth") == "key" else ""))
+        try:
+            port = int(f.get("ssh_port") or 22)
+        except ValueError:
+            port = 22
+        db.execute("UPDATE clients SET name=?, notes=?, ssh_user=?, ssh_port=?, ssh_auth=?, "
+                   "ssh_secret_enc=?, use_sudo=? WHERE id=?",
+                   (f.get("name", c["name"]).strip() or c["name"], f.get("notes", ""),
+                    f.get("ssh_user", "root").strip() or "root", port,
+                    "password" if f.get("ssh_auth") == "password" else "key",
+                    secret_enc, 1 if f.get("use_sudo") else 0, cid))
+        db.commit()
+        flash("Saved.", "ok")
+        return redirect(url_for("main.client_settings", cid=cid))
+    return render_template("settings.html", c=c, hosts=_hosts(cid))
+
+
+@bp.route("/clients/<int:cid>/delete", methods=["POST"])
+@login_required
+def client_delete(cid):
+    c = _client(cid)
+    if request.form.get("confirm") != c["name"]:
+        flash("Type the client name exactly to delete it.", "error")
+        return redirect(url_for("main.client_settings", cid=cid))
+    db = get_db()
+    db.execute("DELETE FROM clients WHERE id=?", (cid,))
+    db.commit()
+    flash(f"{c['name']} deleted. It had a good run.", "ok")
+    return redirect(url_for("main.clients"))
+
+
+@bp.route("/clients/<int:cid>/hosts", methods=["POST"])
+@login_required
+def host_add(cid):
+    _client(cid)
+    f = request.form
+    name, ip = f.get("name", "").strip(), f.get("ip", "").strip()
+    if not name or not builder.IP_RE.match(ip):
+        flash("Host needs a name and an IPv4 address.", "error")
+    else:
+        db = get_db()
+        pos = db.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM hosts WHERE client_id=?",
+                         (cid,)).fetchone()[0]
+        db.execute("INSERT INTO hosts (client_id, name, ip, role, gluster, position) VALUES (?,?,?,?,?,?)",
+                   (cid, name, ip, "worker" if f.get("role") == "worker" else "manager",
+                    1 if f.get("gluster") else 0, pos))
+        db.commit()
+    return redirect(url_for("main.client_settings", cid=cid))
+
+
+@bp.route("/clients/<int:cid>/hosts/<int:hid>", methods=["POST"])
+@login_required
+def host_update(cid, hid):
+    _client(cid)
+    db = get_db()
+    action = request.form.get("action")
+    if action == "delete":
+        db.execute("DELETE FROM hosts WHERE id=? AND client_id=?", (hid, cid))
+    elif action == "forget_key":
+        db.execute("UPDATE hosts SET host_key='' WHERE id=? AND client_id=?", (hid, cid))
+        flash("Host key forgotten; the next connection pins a new one.", "ok")
+    elif action == "save":
+        f = request.form
+        db.execute("UPDATE hosts SET role=?, gluster=? WHERE id=? AND client_id=?",
+                   ("worker" if f.get("role") == "worker" else "manager",
+                    1 if f.get("gluster") else 0, hid, cid))
+    db.commit()
+    return redirect(url_for("main.client_settings", cid=cid))
+
+
+# ------------------------------------------------------------------ build wizard
+
+def _lines(text):
+    return [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+
+
+def _form_to_config(f, old):
+    cfg = builder.default_config()
+    cfg["install_docker"] = bool(f.get("install_docker"))
+    cfg["default_addr_pool"] = f.get("default_addr_pool", "").strip()
+    nets = []
+    for ln in _lines(f.get("networks")):
+        parts = [p.strip() for p in ln.split(",")]
+        nets.append({"name": parts[0],
+                     "subnet": next((p for p in parts[1:] if "/" in p), ""),
+                     "encrypted": "encrypted" in parts[1:],
+                     "attachable": "noattach" not in parts[1:]})
+    cfg["networks"] = nets
+    macs = []
+    for ln in _lines(f.get("macvlans")):
+        p = [x.strip() for x in ln.split(",")] + [""] * 5
+        macs.append({"name": p[0], "parent": p[1], "subnet": p[2], "gateway": p[3], "ip_range": p[4]})
+    cfg["macvlans"] = macs
+    vrfs = []
+    for ln in _lines(f.get("vrfs")):
+        p = [x.strip() for x in ln.split(",")] + ["", ""]
+        vrfs.append({"name": p[0], "table": p[1], "interfaces": p[2].split()})
+    cfg["vrfs"] = vrfs
+
+    g = cfg["gluster"]
+    g.update(enabled=bool(f.get("g_enabled")), install=bool(f.get("g_install")),
+             volume=f.get("g_volume", "gv0").strip(), type=f.get("g_type", "replica"),
+             arbiter=bool(f.get("g_arbiter")), brick_root=f.get("g_brick_root", "").strip(),
+             mount_point=f.get("g_mount_point", "").strip(), force=bool(f.get("g_force")))
+    for key, default in (("replica", 3), ("redundancy", 1)):
+        try:
+            g[key] = int(f.get(f"g_{key}", default))
+        except ValueError:
+            g[key] = default
+
+    k = cfg["keepalived"]
+    k.update(enabled=bool(f.get("k_enabled")), vip=f.get("k_vip", "").strip(),
+             interface=f.get("k_interface", "eth0").strip(),
+             track_container=f.get("k_track", "").strip(),
+             auth_pass=old.get("keepalived", {}).get("auth_pass") or builder.new_auth_pass())
+    try:
+        k["router_id"] = int(f.get("k_router_id", 51))
+    except ValueError:
+        k["router_id"] = 51
+    cfg["addons"] = {a: bool(f.get(f"a_{a}")) for a in addons.CATALOG}
+    return cfg
+
+
+@bp.route("/clients/<int:cid>/build", methods=["GET", "POST"])
+@login_required
+def build(cid):
+    c = _client(cid)
+    hosts = _hosts(cid)
+    db = get_db()
+    cfg = client_config(c)
+    if request.method == "POST":
+        cfg = _form_to_config(request.form, cfg)
+        db.execute("UPDATE clients SET config_json=? WHERE id=?", (json.dumps(cfg), cid))
+        db.commit()
+        flash("Options saved. Review the dry run below before you press the big button.", "ok")
+        return redirect(url_for("main.build", cid=cid) + "#plan")
+    errors = builder.validate(hosts, cfg)
+    plan = [] if errors else builder.plan_preview(builder.build_plan(hosts, cfg))
+    builds = db.execute("SELECT id, started_at, finished_at, status FROM builds WHERE client_id=? "
+                        "ORDER BY id DESC LIMIT 10", (cid,)).fetchall()
+    return render_template("build.html", c=c, hosts=hosts, cfg=cfg, errors=errors, plan=plan,
+                           ha=builder.ha_report(hosts, cfg), builds=builds,
+                           catalog=addons.CATALOG, running=builder.is_running(cid))
+
+
+@bp.route("/clients/<int:cid>/build/run", methods=["POST"])
+@login_required
+def build_run(cid):
+    c = _client(cid)
+    if request.form.get("confirm") != c["name"]:
+        flash("Type the client name to confirm. This SSHes into real machines.", "error")
+        return redirect(url_for("main.build", cid=cid) + "#plan")
+    if not c["ssh_secret_enc"]:
+        flash("Set an SSH key or password in client settings first.", "error")
+        return redirect(url_for("main.build", cid=cid))
+    if builder.validate(_hosts(cid), client_config(c)):
+        flash("Fix the plan errors first.", "error")
+        return redirect(url_for("main.build", cid=cid))
+    bid = builder.start_build(current_app.config["DATABASE"], cid)
+    if bid is None:
+        flash("A build is already running for this client. One fire at a time.", "error")
+        return redirect(url_for("main.build", cid=cid))
+    return redirect(url_for("main.build_log", cid=cid, bid=bid))
+
+
+@bp.route("/clients/<int:cid>/builds/<int:bid>")
+@login_required
+def build_log(cid, bid):
+    c = _client(cid)
+    b = get_db().execute("SELECT * FROM builds WHERE id=? AND client_id=?", (bid, cid)).fetchone()
+    if b is None:
+        abort(404)
+    return render_template("build_log.html", c=c, b=b)
+
+
+@bp.route("/api/clients/<int:cid>/builds/<int:bid>")
+@login_required
+def api_build(cid, bid):
+    b = get_db().execute("SELECT * FROM builds WHERE id=? AND client_id=?", (bid, cid)).fetchone()
+    if b is None:
+        abort(404)
+    return jsonify(status=b["status"], log=b["log"], finished_at=b["finished_at"])
+
+
+# ------------------------------------------------------------------ status API
+
+def _status_payload(cid):
+    c = _client(cid)
+    hosts = _hosts(cid)
+    cfg = client_config(c)
+    st = monitor.get(cid)
+    return {
+        "client": c["name"],
+        "summary": monitor.summarize(st, hosts, cfg),
+        "status": st,
+        "hosts": [{"id": h["id"], "name": h["name"], "ip": h["ip"], "role": h["role"],
+                   "gluster": bool(h["gluster"])} for h in hosts],
+        "config": {"vip": cfg["keepalived"]["vip"] if cfg["keepalived"]["enabled"] else None,
+                   "gluster": cfg["gluster"]["enabled"], "volume": cfg["gluster"]["volume"],
+                   "macvlans": cfg.get("macvlans", []), "vrfs": cfg.get("vrfs", []),
+                   "networks": cfg.get("networks", [])},
+    }
+
+
+@bp.route("/api/clients/<int:cid>/status")
+@login_required
+def api_status(cid):
+    return jsonify(_status_payload(cid))
+
+
+@bp.route("/api/clients/<int:cid>/refresh", methods=["POST"])
+@login_required
+def api_refresh(cid):
+    _client(cid)
+    monitor.poll_client(current_app.config["DATABASE"], cid)
+    return jsonify(_status_payload(cid))
+
+
+@bp.route("/healthz")
+def healthz():
+    return "ok"

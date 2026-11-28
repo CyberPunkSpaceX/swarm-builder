@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% set tab = 'dash' %}
+{% block title %}{{ c.name }} · Swarm Builder{% endblock %}
+{% block body %}
+{% include "_client_nav.html" %}
+
+<div class="summary row wrap" id="summary">
+  <div class="tile" data-k="overall"><span class="dot"></span><div><b>Overall</b><span class="v">…</span></div></div>
+  <div class="tile" data-k="swarm"><span class="dot"></span><div><b>Swarm</b><span class="v">…</span></div></div>
+  <div class="tile" data-k="gluster"><span class="dot"></span><div><b>GlusterFS</b><span class="v">…</span></div></div>
+  <div class="tile" data-k="hosts"><span class="dot"></span><div><b>Hosts</b><span class="v">…</span></div></div>
+  <div class="spacer"></div>
+  <span class="muted small" id="age">never polled</span>
+  <button class="btn" id="refresh">Refresh now</button>
+</div>
+
+<section class="card">
+  <h2>Network map</h2>
+  {% if not hosts %}<p class="muted">No hosts yet. <a href="{{ url_for('main.client_settings', cid=c.id) }}">Add some</a> and the map draws itself.</p>{% endif %}
+  <div id="map" class="map"></div>
+  <div id="netchips" class="pills"></div>
+</section>
+
+<div class="cols">
+  <section class="card">
+    <h2>Swarm nodes</h2>
+    <table id="nodes"><thead><tr><th>Node</th><th>Status</th><th>Availability</th><th>Manager</th><th>Engine</th></tr></thead><tbody></tbody></table>
+    <h3>Services</h3>
+    <table id="services"><thead><tr><th>Service</th><th>Mode</th><th>Replicas</th><th>Image</th></tr></thead><tbody></tbody></table>
+  </section>
+  <section class="card">
+    <h2>GlusterFS</h2>
+    <div id="glmeta" class="muted small"></div>
+    <h3>Bricks</h3>
+    <table id="bricks"><thead><tr><th>Brick</th><th>Online</th></tr></thead><tbody></tbody></table>
+    <h3>Peers</h3>
+    <table id="peers"><thead><tr><th>Peer</th><th>State</th></tr></thead><tbody></tbody></table>
+  </section>
+</div>
+
+<section class="card">
+  <h2>Hosts</h2>
+  <table id="hoststbl"><thead><tr><th>Host</th><th>Role</th><th>Reach</th><th>Load</th><th>CPU</th><th>RAM</th><th>Disk /</th><th>Gluster mount</th><th>glusterd</th><th>keepalived</th><th>Uptime</th></tr></thead><tbody></tbody></table>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+window.SB = {
+  statusUrl: "{{ url_for('main.api_status', cid=c.id) }}",
+  refreshUrl: "{{ url_for('main.api_refresh', cid=c.id) }}",
+};
+</script>
+<script src="{{ url_for('static', filename='dashboard.js') }}"></script>
+{% endblock %}
