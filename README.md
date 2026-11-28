@@ -44,7 +44,7 @@ openssl rand -base64 18 | tee /dev/tty | docker secret create swarmbuilder_admin
 docker stack deploy --with-registry-auth -c deploy/swarm-builder.yml swarm-builder
 ```
 
-The app listens on `:8089`. SQLite lives on a local volume, so the service is pinned to one node (`SWARM-01`).
+The app listens on `:8089`. SQLite lives on a local volume, so the service is pinned to one node (`CP-DOCKER-SWARM-01`).
 **Back up the volume and the master key together**: without the key, stored SSH secrets are unreadable.
 
 ## Layout
