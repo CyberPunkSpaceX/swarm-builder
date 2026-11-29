@@ -63,8 +63,8 @@
     map.replaceChildren();
     const hosts = d.hosts, st = d.status || {hosts: {}, gluster: {}};
     if (!hosts.length) return;
-    const W = Math.max(720, hosts.length * 190 + 40), boxW = 160, boxH = 92;
-    const H = d.config.gluster ? 400 : 290;
+    const W = Math.max(720, hosts.length * 200 + 40), boxW = 170, boxH = 106;
+    const H = d.config.gluster ? 414 : 304;
     const s = svg("svg", {viewBox: "0 0 " + W + " " + H, class: "netmap", role: "img",
                           "aria-label": "Network map"});
     const gap = (W - hosts.length * boxW) / (hosts.length + 1);
@@ -95,18 +95,24 @@
       const title = svg("title", {}, h.name + " " + h.ip + " " + state + (info && info.error ? "\n" + info.error : ""));
       g.appendChild(title);
       g.appendChild(svg("rect", {x: x, y: hostY, width: boxW, height: boxH, rx: 10, class: "node " + state}));
-      g.appendChild(svg("text", {x: x + 12, y: hostY + 22, class: "lbl b"}, h.name));
+      // Line 1: name (shortened to fit; full name in the tooltip). Line 2: IP.
+      // Line 3: role + VIP badges, so nothing ever sits on top of the name or IP.
+      // Long names (CP-DOCKER-SWARM-01) get squeezed to the card width, never cut: the
+      // distinguishing bit is usually at the end.
+      const nameAttrs = {x: x + 12, y: hostY + 22, class: "lbl b"};
+      if (h.name.length > 16) { nameAttrs.textLength = boxW - 24; nameAttrs.lengthAdjust = "spacingAndGlyphs"; }
+      g.appendChild(svg("text", nameAttrs, h.name));
       g.appendChild(svg("text", {x: x + 12, y: hostY + 40, class: "lbl m"}, h.ip));
-      g.appendChild(svg("text", {x: x + boxW - 12, y: hostY + 22, class: "lbl r role-" + h.role},
+      g.appendChild(svg("text", {x: x + 12, y: hostY + 58, class: "lbl tag role-" + h.role},
         h.role === "manager" ? "MGR" : "WRK"));
-      if (heldBy[h.name]) g.appendChild(svg("text", {x: x + boxW - 12, y: hostY + 40, class: "lbl r vip"},
+      if (heldBy[h.name]) g.appendChild(svg("text", {x: x + 48, y: hostY + 58, class: "lbl tag vip"},
         "VIP ." + heldBy[h.name].join(" .")));
       // mini bars: cpu(load/cores), ram, disk
       const bars = [
         ["CPU", info && info.load && info.cpus ? Math.min(100, 100 * info.load[0] / info.cpus) : undefined],
         ["RAM", info && info.mem_used_pct], ["DSK", info && info.disk_used_pct]];
       bars.forEach((b, j) => {
-        const by = hostY + 54 + j * 11;
+        const by = hostY + 68 + j * 11;
         g.appendChild(svg("text", {x: x + 12, y: by + 7, class: "lbl xs"}, b[0]));
         g.appendChild(svg("rect", {x: x + 40, y: by, width: boxW - 56, height: 7, rx: 3, class: "bar bg"}));
         if (b[1] !== undefined)
@@ -119,7 +125,7 @@
     if (d.config.gluster) {
       const vols = (d.config.volumes && d.config.volumes.length) ? d.config.volumes : [d.config.volume];
       const vs = (st.gluster || {}).volstatus || {};
-      const gy = 310, bricks = [].concat(...vols.map(v => vs[v] || []));
+      const gy = 324, bricks = [].concat(...vols.map(v => vs[v] || []));
       const bricksByIp = {};
       bricks.forEach(b => { const k = b.brick.split(":")[0]; bricksByIp[k] = (bricksByIp[k] !== false) && b.online; });
       const glState = d.summary.gluster;
@@ -175,6 +181,14 @@
       : (d.config.gluster ? "Volume not found (yet)." : "Gluster disabled for this client.");
     fillTable("bricks", [].concat(...vols.map(vn => ((gl.volstatus || {})[vn] || []).map(b =>
       [(vols.length > 1 ? vn + " " : "") + b.brick, badge(b.online ? "online" : "OFFLINE", b.online ? "ok" : "down")]))));
+    const stor = st.storage || {};
+    fillTable("capacity", (d.config.mounts || []).map(m => {
+      const z = stor[m.mount];
+      if (!z) return [m.volume || "–", m.mount, "–", "–", badge("not mounted / no data", "warn")];
+      const p = 100 * z.used / z.total;
+      return [m.volume || "–", m.mount, bytes(z.used) + " of " + bytes(z.total), bytes(z.avail) + " free",
+              badge(pct(p) + " used", level(p, 80, 92))];
+    }));
     if (document.getElementById("vips")) {
       const held = st.vips || {};
       fillTable("vips", (d.config.vips || []).map(v => [v.vip, v.label || "–",
@@ -192,6 +206,8 @@
         badge(pct(i.disk_used_pct) + " of " + bytes(i.disk_total), level(i.disk_used_pct, 80, 92)),
         h.gluster || i.gluster_mounted !== undefined ? badge(i.gluster_mounted ? "mounted" :
           "NOT mounted: " + Object.keys(i.mounts || {}).filter(m => !i.mounts[m]).join(" "), i.gluster_mounted ? "ok" : "warn") : "–",
+        h.gluster && i.brick_disk ? badge(pct(100 * i.brick_disk.used / i.brick_disk.total) + " of " + bytes(i.brick_disk.total),
+          level(100 * i.brick_disk.used / i.brick_disk.total, 80, 92)) : "–",
         i.glusterd ? badge(i.glusterd, i.glusterd === "active" ? "ok" : "warn") : "–",
         i.keepalived ? badge(i.keepalived, i.keepalived === "active" ? "ok" : "warn") : "–",
         dur(i.uptime_s)];

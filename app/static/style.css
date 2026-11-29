@@ -143,6 +143,10 @@ td.actions form { display: inline; }
 .netmap .lbl.m { fill: var(--muted); font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
 .netmap .lbl.xs { fill: var(--muted); font-size: 8px; }
 .netmap .lbl.c { text-anchor: middle; font-weight: 600; }
+.netmap .lbl.tag { font-size: 10px; font-weight: 700; letter-spacing: .04em; }
+.netmap .lbl.tag.role-manager { fill: var(--accent); }
+.netmap .lbl.tag.role-worker { fill: var(--muted); }
+.netmap .lbl.tag.vip { fill: var(--accent2); }
 .netmap .lbl.r { text-anchor: end; font-weight: 700; font-size: 11px; }
 .netmap .role-manager { fill: var(--accent); }
 .netmap .role-worker { fill: var(--muted); }

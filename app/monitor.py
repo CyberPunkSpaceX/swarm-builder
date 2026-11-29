@@ -18,6 +18,11 @@ HOST_CMD = (
     "echo UP $(cut -d. -f1 /proc/uptime); "
     "echo SWARM $(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null || echo none); "
     "for mp in __MPS__; do (mountpoint -q \"$mp\" && echo MOUNT \"$mp\" yes || echo MOUNT \"$mp\" no); done; "
+    # Gluster capacity: df on each FUSE mount (= whole volume) and on the brick disk. Plain df, no
+    # root needed. timeout so a wedged FUSE mount can't hang the poll.
+    "for mp in __MPS__; do mountpoint -q \"$mp\" && timeout 5 df -B1 --output=size,used,avail \"$mp\" 2>/dev/null"
+    " | tail -1 | awk -v m=\"$mp\" '{print \"GSIZE\",m,$1,$2,$3}'; done; "
+    "(timeout 5 df -B1 --output=size,used,avail __BRICK__ 2>/dev/null | tail -1 | awk '{print \"BRICK\",$1,$2,$3}'); "
     "(systemctl is-active glusterd 2>/dev/null | sed 's/^/GLUSTERD /' || true); "
     "(systemctl is-active keepalived 2>/dev/null | sed 's/^/KEEPALIVED /' || true); "
     "ip -4 -o addr show | awk '{print \"ADDR\",$4}'"
@@ -25,7 +30,7 @@ HOST_CMD = (
 
 
 def parse_host(out):
-    r = {"addrs": [], "mounts": {}}
+    r = {"addrs": [], "mounts": {}, "gsize": {}}
     for line in out.splitlines():
         parts = line.split()
         if not parts:
@@ -52,6 +57,10 @@ def parse_host(out):
                 else:
                     r["mounts"][v[0]] = v[-1] == "yes"
                 r["gluster_mounted"] = all(r["mounts"].values())
+            elif k == "GSIZE":
+                r["gsize"][v[0]] = {"total": int(v[1]), "used": int(v[2]), "avail": int(v[3])}
+            elif k == "BRICK":
+                r["brick_disk"] = {"total": int(v[0]), "used": int(v[1]), "avail": int(v[2])}
             elif k == "GLUSTERD":
                 r["glusterd"] = v[0]
             elif k == "KEEPALIVED":
@@ -207,7 +216,8 @@ def collect(client, hosts, cfg, secret, pin_cb=None):
             with ssh.open_for(client, h, secret, timeout=5) as s:
                 if s.new_host_key and pin_cb:
                     pin_cb(h["id"], s.new_host_key)
-                code, out, err = s.run(HOST_CMD.replace("__MPS__", mps), timeout=20)
+                code, out, err = s.run(HOST_CMD.replace("__MPS__", mps).replace(
+                    "__BRICK__", shlex.quote(cfg["gluster"]["brick_root"] or "/")), timeout=25)
                 info.update(parse_host(out))
                 info["reachable"] = True
                 extra = {}
@@ -236,6 +246,13 @@ def collect(client, hosts, cfg, secret, pin_cb=None):
                 result["vips"][vip] = h["name"]
         if vips and result["vips"].get(vips[0]):
             result["vip"] = result["vips"][vips[0]]
+
+    # Volume capacity: every client of a volume sees the same df, so take the first host that has it.
+    storage = {}
+    for _h, info in results:
+        for mp, sz in (info.get("gsize") or {}).items():
+            storage.setdefault(mp, sz)
+    result["storage"] = storage
 
     # Gluster: one host at a time, in host order. Stop at the first complete answer; if a host
     # comes back partial (lock contention, a sick glusterd), try the next and keep the best.
