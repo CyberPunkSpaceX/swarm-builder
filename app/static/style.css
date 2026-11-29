@@ -103,6 +103,13 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
 th { color: var(--muted); font-weight: 500; }
 td.actions { white-space: nowrap; }
+/* Grid children default to min-width:auto, so one long cell could push a card past its column. */
+.cols > * { min-width: 0; }
+.card { overflow-x: auto; }
+td { overflow-wrap: break-word; }
+.trunc { display: inline-block; max-width: 24ch; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; vertical-align: bottom; }
+.note { margin: 6px 0 0; }
 td.actions form { display: inline; }
 .addhost { margin-top: 12px; }
 .addhost input { width: 160px; }

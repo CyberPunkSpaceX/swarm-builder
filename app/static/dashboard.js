@@ -41,7 +41,9 @@
       const tr = el("tr");
       cells.forEach(c => {
         const td = el("td");
-        if (c && typeof c === "object") { td.appendChild(el("span", {class: "pill " + c.cls}, c.t)); }
+        if (c && typeof c === "object" && c.trunc) {
+          td.appendChild(el("span", {class: "trunc", title: c.t}, c.t));
+        } else if (c && typeof c === "object") { td.appendChild(el("span", {class: "pill " + c.cls}, c.t)); }
         else td.textContent = c === undefined || c === null ? "–" : c;
         tr.appendChild(td);
       });
@@ -168,7 +170,8 @@
       n.EngineVersion]));
     fillTable("services", (sw.services || []).map(s => {
       const [run, want] = (s.Replicas || "0/0").split(" ")[0].split("/").map(Number);
-      return [s.Name, s.Mode, badge(s.Replicas, run >= want ? "ok" : (run ? "warn" : "down")), s.Image];
+      return [s.Name, s.Mode, badge(s.Replicas, run >= want ? "ok" : (run ? "warn" : "down")),
+              {t: s.Image, trunc: true}];
     }));
 
     const gl = st.gluster || {};
@@ -189,6 +192,17 @@
       return [m.volume || "–", m.mount, bytes(z.used) + " of " + bytes(z.total), bytes(z.avail) + " free",
               badge(pct(p) + " used", level(p, 80, 92))];
     }));
+    // Volumes whose bricks sit on the same filesystem report the same df: that's one disk, not two.
+    const seen = {}, shared = [];
+    (d.config.mounts || []).forEach(m => {
+      const z = stor[m.mount]; if (!z) return;
+      const k = z.total + "/" + z.used;
+      if (seen[k]) shared.push([seen[k], m.volume || m.mount]); else seen[k] = m.volume || m.mount;
+    });
+    document.getElementById("capnote").textContent = shared.length
+      ? shared.map(p => p[0] + " and " + p[1]).join("; ") + " keep their bricks on the same disk, so they show the " +
+        "same size and share that free space. It's one pool, not double the room."
+      : "";
     if (document.getElementById("vips")) {
       const held = st.vips || {};
       fillTable("vips", (d.config.vips || []).map(v => [v.vip, v.label || "–",
