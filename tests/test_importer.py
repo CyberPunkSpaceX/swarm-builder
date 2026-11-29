@@ -293,3 +293,58 @@ def test_cli_import(app, monkeypatch):  # noqa: F811
     r = app.test_cli_runner().invoke(args=["import-swarm", "--name", "Homelab", "--manager", "10.40.45.200",
                                            "--key-file", "-"], input="KEY\n")
     assert r.exit_code != 0 and "already exists" in r.output
+
+
+def test_gluster_reads_run_on_one_host_at_a_time(monkeypatch):
+    """glusterd refuses parallel `volume status`; the poller must ask hosts one by one and
+    fall through to the next host when an answer comes back partial."""
+    import threading as th
+    cfg = importer.assemble(raw(), "10.40.45.200")["config"]
+    vstat_ok = """<cliOutput><volStatus><volumes>
+<volume><volName>swarmdata</volName><node><hostname>SWARM-01</hostname><path>/b</path><status>1</status></node></volume>
+<volume><volName>swarmdb</volName><node><hostname>SWARM-01</hostname><path>/d</path><status>1</status></node></volume>
+</volumes></volStatus></cliOutput>"""
+    active, peak, calls = [0], [0], []
+    lock = th.Lock()
+
+    class S:
+        use_sudo, user = True, "root"
+
+        def __init__(self, ip):
+            self.ip, self.new_host_key = ip, None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def run(self, cmd, timeout=0, sudo=None):
+            if cmd.startswith("gluster"):
+                with lock:
+                    active[0] += 1
+                    peak[0] = max(peak[0], active[0])
+                calls.append((self.ip, cmd))
+                import time as t
+                t.sleep(0.01)
+                with lock:
+                    active[0] -= 1
+                if "volume info" in cmd:
+                    return 0, VOLINFO, ""
+                if "volume status" in cmd:   # first host is "locked out": empty answer
+                    return (1, "", "Another transaction is in progress") if self.ip == "10.40.45.200" \
+                        else (0, vstat_ok, "")
+                return 0, "", ""
+            if cmd.startswith("docker"):
+                return 0, "", ""
+            return 0, "SWARM active\nGLUSTERD active\nMOUNT /mnt/gluster yes\n", ""
+
+    monkeypatch.setattr(monitor.ssh, "open_for", lambda c, h, sec, timeout=5: S(h["ip"]))
+    monkeypatch.setattr(monitor.time, "sleep", lambda s: None)
+    hosts = [{"id": i, "name": f"SWARM-0{i}", "ip": f"10.40.45.{199 + i}", "role": "manager",
+              "gluster": 1} for i in (1, 2, 3)]
+    st = monitor.collect({}, hosts, cfg, "k")
+    assert peak[0] == 1, "gluster commands ran on several hosts at once"
+    assert st["gluster"]["source"] == "SWARM-02"
+    assert set(st["gluster"]["volstatus"]) == {"swarmdata", "swarmdb"}
+    assert not any(ip == "10.40.45.202" for ip, _ in calls), "kept asking after a complete answer"

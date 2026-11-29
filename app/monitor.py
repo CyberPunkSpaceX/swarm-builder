@@ -169,6 +169,32 @@ def _read(s, cmd, timeout):
     return code, out, err
 
 
+def gluster_reads(s, cfg):
+    """All Gluster reads from one host. Never run these on several hosts at once: glusterd takes a
+    cluster-wide lock for `volume status`, so parallel callers get refused and come back empty."""
+    _, peers, _ = _read(s, "gluster peer status --xml", 20)
+    _, vinfo, _ = _read(s, "gluster volume info --xml", 20)
+    _, vstat, _ = _read(s, "gluster volume status all --xml", 30)
+    g = {"peers": parse_peers(peers), "volumes": parse_volinfo(vinfo),
+         "volstatus": parse_volstatus(vstat)}
+    names = {v["name"] for v in g["volumes"]}
+    heal = {}
+    for vol in volumes_to_watch(cfg):
+        if vol in names:
+            _, hout, _ = _read(s, f"gluster volume heal {shlex.quote(vol)} info", 30)
+            heal[vol] = parse_heal(hout)
+    g["heal"] = heal
+    g["heal_pending"] = sum(heal.values()) if heal else None
+    return g
+
+
+def gluster_complete(g, cfg):
+    """True when every watched volume that exists also came back with brick status."""
+    names = {v["name"] for v in g.get("volumes") or []}
+    want = [v for v in volumes_to_watch(cfg) if v in names]
+    return bool(names) and all(g["volstatus"].get(v) for v in want)
+
+
 def collect(client, hosts, cfg, secret, pin_cb=None):
     mps = " ".join(shlex.quote(m) for m in mount_points(cfg))
     vips = vip_list(cfg)
@@ -190,21 +216,6 @@ def collect(client, hosts, cfg, secret, pin_cb=None):
                     _, svcs, _ = s.run("docker service ls --format '{{json .}}'", timeout=20)
                     extra["nodes"] = parse_json_lines(nodes)
                     extra["services"] = parse_json_lines(svcs)
-                if h["gluster"] and info.get("glusterd") == "active":
-                    _, peers, _ = _read(s, "gluster peer status --xml", 20)
-                    _, vinfo, _ = _read(s, "gluster volume info --xml", 20)
-                    _, vstat, _ = _read(s, "gluster volume status all --xml", 30)
-                    extra["peers"] = parse_peers(peers)
-                    extra["volumes"] = parse_volinfo(vinfo)
-                    extra["volstatus"] = parse_volstatus(vstat)
-                    names = {v["name"] for v in extra["volumes"]}
-                    heal = {}
-                    for vol in volumes_to_watch(cfg):
-                        if vol in names:
-                            _, hout, _ = _read(s, f"gluster volume heal {shlex.quote(vol)} info", 30)
-                            heal[vol] = parse_heal(hout)
-                    extra["heal"] = heal
-                    extra["heal_pending"] = sum(heal.values()) if heal else None
                 info["_extra"] = extra
         except Exception as e:  # noqa: BLE001
             info["error"] = f"{type(e).__name__}: {e}"[:200]
@@ -220,15 +231,35 @@ def collect(client, hosts, cfg, secret, pin_cb=None):
         if "nodes" in extra and not result["swarm"]:
             result["swarm"] = {"nodes": extra["nodes"], "services": extra["services"],
                                "source": h["name"]}
-        if "volumes" in extra and not result["gluster"]:
-            result["gluster"] = {k: extra.get(k) for k in
-                                 ("peers", "volumes", "volstatus", "heal", "heal_pending")}
-            result["gluster"]["source"] = h["name"]
         for vip in vips:
             if vip in info.get("addrs", []):
                 result["vips"][vip] = h["name"]
         if vips and result["vips"].get(vips[0]):
             result["vip"] = result["vips"][vips[0]]
+
+    # Gluster: one host at a time, in host order. Stop at the first complete answer; if a host
+    # comes back partial (lock contention, a sick glusterd), try the next and keep the best.
+    if cfg["gluster"]["enabled"]:
+        best = None
+        for h, info in results:
+            if not (h["gluster"] and info.get("glusterd") == "active"):
+                continue
+            for attempt in range(2):
+                try:
+                    with ssh.open_for(client, h, secret, timeout=5) as s:
+                        g = gluster_reads(s, cfg)
+                except Exception:  # noqa: BLE001
+                    break
+                g["source"] = h["name"]
+                if best is None or len(g["volstatus"]) > len(best["volstatus"]):
+                    best = g
+                if gluster_complete(g, cfg):
+                    break
+                time.sleep(1.5)
+            if best and gluster_complete(best, cfg):
+                break
+        if best:
+            result["gluster"] = best
     return result
 
 
