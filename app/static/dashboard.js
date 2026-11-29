@@ -76,11 +76,14 @@
     s.appendChild(svg("line", {x1: W / 2, y1: 50, x2: W / 2, y2: busY, class: "wire"}));
     s.appendChild(svg("line", {x1: gap / 2, y1: busY, x2: W - gap / 2, y2: busY, class: "wire bus"}));
 
-    if (d.config.vip) {
-      const holder = st.vip;
-      s.appendChild(svg("text", {x: W / 2 + 80, y: 37, class: "lbl vip"},
-        "VIP " + d.config.vip + (holder ? " → " + holder : " (holder unknown)")));
-    }
+    const vips = d.config.vips || [], held = st.vips || {};
+    vips.forEach((v, i) => {
+      const holder = held[v.vip];
+      s.appendChild(svg("text", {x: W / 2 + 80, y: 22 + i * 14, class: "lbl vip"},
+        "VIP " + v.vip + (holder ? " → " + holder : " (nobody!)")));
+    });
+    const heldBy = {};
+    Object.keys(held).forEach(ip => { if (held[ip]) (heldBy[held[ip]] = heldBy[held[ip]] || []).push(ip.split(".").pop()); });
 
     const pos = {};
     hosts.forEach((h, i) => {
@@ -96,7 +99,8 @@
       g.appendChild(svg("text", {x: x + 12, y: hostY + 40, class: "lbl m"}, h.ip));
       g.appendChild(svg("text", {x: x + boxW - 12, y: hostY + 22, class: "lbl r role-" + h.role},
         h.role === "manager" ? "MGR" : "WRK"));
-      if (st.vip === h.name) g.appendChild(svg("text", {x: x + boxW - 12, y: hostY + 40, class: "lbl r vip"}, "VIP"));
+      if (heldBy[h.name]) g.appendChild(svg("text", {x: x + boxW - 12, y: hostY + 40, class: "lbl r vip"},
+        "VIP ." + heldBy[h.name].join(" .")));
       // mini bars: cpu(load/cores), ram, disk
       const bars = [
         ["CPU", info && info.load && info.cpus ? Math.min(100, 100 * info.load[0] / info.cpus) : undefined],
@@ -113,15 +117,18 @@
     });
 
     if (d.config.gluster) {
-      const gy = 310, bricks = ((st.gluster || {}).volstatus || {})[d.config.volume] || [];
+      const vols = (d.config.volumes && d.config.volumes.length) ? d.config.volumes : [d.config.volume];
+      const vs = (st.gluster || {}).volstatus || {};
+      const gy = 310, bricks = [].concat(...vols.map(v => vs[v] || []));
       const bricksByIp = {};
-      bricks.forEach(b => { bricksByIp[b.brick.split(":")[0]] = b.online; });
+      bricks.forEach(b => { const k = b.brick.split(":")[0]; bricksByIp[k] = (bricksByIp[k] !== false) && b.online; });
       const glState = d.summary.gluster;
       s.appendChild(svg("rect", {x: W / 2 - 110, y: gy + 30, width: 220, height: 40, rx: 20, class: "node gl " + glState}));
-      s.appendChild(svg("text", {x: W / 2, y: gy + 55, class: "lbl c"}, "Gluster " + d.config.volume));
+      s.appendChild(svg("text", {x: W / 2, y: gy + 55, class: "lbl c"}, "Gluster " + vols.join(" + ")));
       hosts.filter(h => h.gluster).forEach(h => {
         const on = bricksByIp[h.ip] !== undefined ? bricksByIp[h.ip] :
-                   bricks.some(b => b.brick.startsWith(h.name + ":")) ;
+                   bricksByIp[h.name] !== undefined ? bricksByIp[h.name] :
+                   bricks.some(b => b.brick.toLowerCase().startsWith(h.name.toLowerCase() + ":"));
         const cls = bricks.length ? (on ? "ok" : "down") : "unknown";
         s.appendChild(svg("line", {x1: pos[h.id], y1: hostY + boxH, x2: W / 2, y2: gy + 30, class: "wire dash " + cls}));
       });
@@ -159,11 +166,20 @@
     }));
 
     const gl = st.gluster || {};
-    const vol = (gl.volumes || []).find(v => v.name === d.config.volume);
-    document.getElementById("glmeta").textContent = vol
-      ? vol.name + " · " + vol.type + " · " + vol.status + " · heal pending: " + (gl.heal_pending ?? "–") + " · via " + gl.source
+    const vols = (d.config.volumes && d.config.volumes.length) ? d.config.volumes : [d.config.volume];
+    const found = (gl.volumes || []).filter(v => vols.includes(v.name));
+    const heal = gl.heal || {};
+    document.getElementById("glmeta").textContent = found.length
+      ? found.map(v => v.name + " · " + v.type + " · " + v.status + " · heal pending: " +
+          (heal[v.name] ?? (vols.length === 1 ? gl.heal_pending : undefined) ?? "–")).join("  |  ") + " · via " + gl.source
       : (d.config.gluster ? "Volume not found (yet)." : "Gluster disabled for this client.");
-    fillTable("bricks", ((gl.volstatus || {})[d.config.volume] || []).map(b => [b.brick, badge(b.online ? "online" : "OFFLINE", b.online ? "ok" : "down")]));
+    fillTable("bricks", [].concat(...vols.map(vn => ((gl.volstatus || {})[vn] || []).map(b =>
+      [(vols.length > 1 ? vn + " " : "") + b.brick, badge(b.online ? "online" : "OFFLINE", b.online ? "ok" : "down")]))));
+    if (document.getElementById("vips")) {
+      const held = st.vips || {};
+      fillTable("vips", (d.config.vips || []).map(v => [v.vip, v.label || "–",
+        held[v.vip] ? badge(held[v.vip], "ok") : badge("nobody holds it", "down")]));
+    }
     fillTable("peers", (gl.peers || []).map(p => [p.hostname, badge(p.state || (p.connected ? "connected" : "disconnected"), p.connected ? "ok" : "down")]));
 
     fillTable("hoststbl", d.hosts.map(h => {
@@ -174,7 +190,8 @@
         badge(pct(cpu) + " of " + i.cpus, level(cpu, 75, 100)),
         badge(pct(i.mem_used_pct) + " of " + bytes(i.mem_total), level(i.mem_used_pct, 80, 92)),
         badge(pct(i.disk_used_pct) + " of " + bytes(i.disk_total), level(i.disk_used_pct, 80, 92)),
-        h.gluster || i.gluster_mounted !== undefined ? badge(i.gluster_mounted ? "mounted" : "NOT mounted", i.gluster_mounted ? "ok" : "warn") : "–",
+        h.gluster || i.gluster_mounted !== undefined ? badge(i.gluster_mounted ? "mounted" :
+          "NOT mounted: " + Object.keys(i.mounts || {}).filter(m => !i.mounts[m]).join(" "), i.gluster_mounted ? "ok" : "warn") : "–",
         i.glusterd ? badge(i.glusterd, i.glusterd === "active" ? "ok" : "warn") : "–",
         i.keepalived ? badge(i.keepalived, i.keepalived === "active" ? "ok" : "warn") : "–",
         dur(i.uptime_s)];

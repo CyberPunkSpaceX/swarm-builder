@@ -72,6 +72,14 @@
 
 <section class="card dangerzone">
   <h2>Danger zone</h2>
+  {% if cfg.build_locked %}
+  <form method="post" action="{{ url_for('main.client_unlock', cid=c.id) }}" class="row wrap">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input name="confirm" placeholder="Type {{ c.name }} to unlock builds">
+    <button class="btn danger">Unlock builds</button>
+    <span class="muted small">Imported{% if cfg.imported %} {{ cfg.imported.at }} from {{ cfg.imported.from }}{% endif %}. Builds are locked so the Build tab can't touch this cluster. Unlock only if you want the builder to manage it.</span>
+  </form>
+  {% endif %}
   <form method="post" action="{{ url_for('main.client_delete', cid=c.id) }}" class="row wrap">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <input name="confirm" placeholder="Type {{ c.name }} to delete">

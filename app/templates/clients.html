@@ -3,6 +3,8 @@
 {% block body %}
 <div class="row between">
   <h1>Clients</h1>
+  <div class="row">
+  <a class="btn" href="{{ url_for('main.client_import') }}">Import existing swarm</a>
   <details class="add">
     <summary class="btn primary">+ New client</summary>
     <form method="post" class="card">
@@ -12,10 +14,11 @@
       <button class="btn primary">Create</button>
     </form>
   </details>
+  </div>
 </div>
 
 {% if not rows %}
-<div class="card empty">No clients yet. Every empire starts with one victim. Add a client.</div>
+<div class="card empty">No clients yet. Every empire starts with one victim. Add a client, or import a swarm you already run.</div>
 {% endif %}
 
 <div class="grid">
@@ -31,6 +34,8 @@
       <span class="pill {{ r.summary.swarm }}">Swarm: {{ r.summary.swarm }}</span>
       <span class="pill {{ r.summary.gluster }}">Gluster: {{ r.summary.gluster }}</span>
       <span class="pill {{ r.summary.hosts }}">Hosts: {{ r.summary.hosts }}</span>
+      {% if r.summary.vips not in ('off', 'unknown') %}<span class="pill {{ r.summary.vips }}">VIPs: {{ r.summary.vips }}</span>{% endif %}
+      {% if r.imported %}<span class="pill">imported</span>{% endif %}
     </div>
   </a>
 {% endfor %}

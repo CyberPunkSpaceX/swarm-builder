@@ -7,7 +7,7 @@ from flask import (Blueprint, abort, current_app, flash, jsonify, redirect, rend
                    request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import addons, builder, crypto, monitor
+from . import addons, builder, crypto, importer, monitor
 from .db import client_config, get_db
 
 bp = Blueprint("main", __name__)
@@ -177,7 +177,7 @@ def clients():
     for c in db.execute("SELECT * FROM clients ORDER BY name"):
         hosts = _hosts(c["id"])
         cfg = client_config(c)
-        rows.append({"c": c, "hosts": len(hosts),
+        rows.append({"c": c, "hosts": len(hosts), "imported": bool(cfg.get("imported")),
                      "summary": monitor.summarize(monitor.get(c["id"]), hosts, cfg)})
     return render_template("clients.html", rows=rows)
 
@@ -212,7 +212,7 @@ def client_settings(cid):
         db.commit()
         flash("Saved.", "ok")
         return redirect(url_for("main.client_settings", cid=cid))
-    return render_template("settings.html", c=c, hosts=_hosts(cid))
+    return render_template("settings.html", c=c, hosts=_hosts(cid), cfg=client_config(c))
 
 
 @bp.route("/clients/<int:cid>/delete", methods=["POST"])
@@ -268,6 +268,104 @@ def host_update(cid, hid):
     return redirect(url_for("main.client_settings", cid=cid))
 
 
+# ------------------------------------------------------------------ import an existing swarm
+
+@bp.route("/clients/import", methods=["GET", "POST"])
+@login_required
+def client_import():
+    f = request.form
+    if request.method == "POST":
+        name = f.get("name", "").strip()
+        ip = f.get("manager_ip", "").strip()
+        secret = f.get("ssh_secret", "").strip()
+        auth = "password" if f.get("ssh_auth") == "password" else "key"
+        try:
+            port = int(f.get("ssh_port") or 22)
+        except ValueError:
+            port = 22
+        user = f.get("ssh_user", "root").strip() or "root"
+        use_sudo = bool(f.get("use_sudo"))
+        if not name:
+            flash("Give the imported swarm a client name.", "error")
+        elif get_db().execute("SELECT 1 FROM clients WHERE name=?", (name,)).fetchone():
+            flash("A client with that name already exists.", "error")
+        elif not builder.IP_RE.match(ip):
+            flash("Manager address must be an IPv4 address.", "error")
+        elif not secret:
+            flash("Paste the SSH key or password. Discovery can't read minds, only clusters.", "error")
+        else:
+            if auth == "key":
+                secret += "\n"
+            try:
+                data = importer.discover(ip, port, user, auth, secret, use_sudo)
+            except importer.DiscoveryError as e:
+                flash(str(e), "error")
+            else:
+                token = importer.stash(data, {
+                    "name": name, "notes": f.get("notes", "").strip(), "ssh_user": user,
+                    "ssh_port": port, "ssh_auth": auth, "use_sudo": use_sudo,
+                    "ssh_secret_enc": crypto.encrypt(secret)})
+                return redirect(url_for("main.client_import_review", token=token))
+    return render_template("import.html", f=f)
+
+
+@bp.route("/clients/import/<token>", methods=["GET", "POST"])
+@login_required
+def client_import_review(token):
+    item = importer.take(token, peek=True)
+    if item is None:
+        flash("That import preview expired. Run discovery again.", "error")
+        return redirect(url_for("main.client_import"))
+    data, sf = item["data"], item["ssh"]
+    if request.method == "POST":
+        picked = set(request.form.getlist("host"))
+        hosts = [h for h in data["hosts"] if h["ip"] in picked]
+        if not hosts:
+            flash("Pick at least one host to import.", "error")
+            return redirect(url_for("main.client_import_review", token=token))
+        db = get_db()
+        try:
+            cur = db.execute(
+                "INSERT INTO clients (name, notes, ssh_user, ssh_port, ssh_auth, ssh_secret_enc, "
+                "use_sudo, config_json) VALUES (?,?,?,?,?,?,?,?)",
+                (sf["name"], sf["notes"], sf["ssh_user"], sf["ssh_port"], sf["ssh_auth"],
+                 sf["ssh_secret_enc"], 1 if sf["use_sudo"] else 0, json.dumps(data["config"])))
+        except Exception:  # noqa: BLE001 - unique constraint
+            flash("A client with that name appeared in the meantime. Pick another name.", "error")
+            return redirect(url_for("main.client_import"))
+        cid = cur.lastrowid
+        for pos, h in enumerate(hosts, 1):
+            key = data["manager_host_key"] if h["ip"] == data["manager_ip"] else ""
+            db.execute("INSERT INTO hosts (client_id, name, ip, role, gluster, host_key, position) "
+                       "VALUES (?,?,?,?,?,?,?)",
+                       (cid, h["name"], h["ip"], h["role"], 1 if h["gluster"] else 0, key, pos))
+        db.commit()
+        importer.take(token)
+        threading.Thread(target=monitor.poll_client, daemon=True,
+                         args=(current_app.config["DATABASE"], cid)).start()
+        flash(f"Imported {sf['name']}: {len(hosts)} hosts. Nothing on the cluster was touched. "
+              "First poll is running.", "ok")
+        return redirect(url_for("main.dashboard", cid=cid))
+    return render_template("import_review.html", data=data, sf=sf, token=token)
+
+
+@bp.route("/clients/<int:cid>/unlock", methods=["POST"])
+@login_required
+def client_unlock(cid):
+    c = _client(cid)
+    if request.form.get("confirm") != c["name"]:
+        flash("Type the client name exactly to unlock builds.", "error")
+        return redirect(url_for("main.client_settings", cid=cid))
+    cfg = client_config(c)
+    cfg["build_locked"] = False
+    db = get_db()
+    db.execute("UPDATE clients SET config_json=? WHERE id=?", (json.dumps(cfg), cid))
+    db.commit()
+    flash("Builds unlocked. The Build tab can now SSH in and change things. Dry run first, always.",
+          "ok")
+    return redirect(url_for("main.build", cid=cid))
+
+
 # ------------------------------------------------------------------ build wizard
 
 def _lines(text):
@@ -318,6 +416,14 @@ def _form_to_config(f, old):
     except ValueError:
         k["router_id"] = 51
     cfg["addons"] = {a: bool(f.get(f"a_{a}")) for a in addons.CATALOG}
+    # Things the build form doesn't edit but an import set: keep them.
+    for key in ("imported", "build_locked"):
+        if key in old:
+            cfg[key] = old[key]
+    for sect, keys in (("gluster", ("monitor_volumes", "mounts")), ("keepalived", ("vips",))):
+        for key in keys:
+            if key in old.get(sect, {}):
+                cfg[sect][key] = old[sect][key]
     return cfg
 
 
@@ -396,10 +502,20 @@ def _status_payload(cid):
         "hosts": [{"id": h["id"], "name": h["name"], "ip": h["ip"], "role": h["role"],
                    "gluster": bool(h["gluster"])} for h in hosts],
         "config": {"vip": cfg["keepalived"]["vip"] if cfg["keepalived"]["enabled"] else None,
+                   "vips": [{"vip": v, "label": _vip_label(cfg, v)} for v in monitor.vip_list(cfg)],
+                   "volumes": monitor.volumes_to_watch(cfg) if cfg["gluster"]["enabled"] else [],
+                   "imported": cfg.get("imported"),
                    "gluster": cfg["gluster"]["enabled"], "volume": cfg["gluster"]["volume"],
                    "macvlans": cfg.get("macvlans", []), "vrfs": cfg.get("vrfs", []),
                    "networks": cfg.get("networks", [])},
     }
+
+
+def _vip_label(cfg, vip):
+    for v in cfg["keepalived"].get("vips") or []:
+        if v.get("vip") == vip:
+            return v.get("instance") or ""
+    return ""
 
 
 @bp.route("/api/clients/<int:cid>/status")

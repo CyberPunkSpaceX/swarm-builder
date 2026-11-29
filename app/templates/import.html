@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Import existing swarm · Swarm Builder{% endblock %}
+{% block body %}
+<h1><a class="muted" href="{{ url_for('main.clients') }}">Clients</a> / Import existing swarm</h1>
+
+<div class="cols">
+<section class="card">
+  <h2>1. Point me at a manager</h2>
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>Client name <input name="name" value="{{ f.get('name', '') }}" required placeholder="Homelab"></label>
+    <label>Notes <textarea name="notes" rows="2">{{ f.get('notes', '') }}</textarea></label>
+    <label>Any manager's IP <input name="manager_ip" value="{{ f.get('manager_ip', '') }}" required placeholder="10.40.45.200"></label>
+    <div class="row">
+      <label>SSH user <input name="ssh_user" value="{{ f.get('ssh_user', 'root') }}"></label>
+      <label>Port <input name="ssh_port" type="number" value="{{ f.get('ssh_port', 22) }}" min="1" max="65535"></label>
+    </div>
+    <label>Auth
+      <select name="ssh_auth">
+        <option value="key" {{ 'selected' if f.get('ssh_auth') != 'password' }}>Private key</option>
+        <option value="password" {{ 'selected' if f.get('ssh_auth') == 'password' }}>Password</option>
+      </select>
+    </label>
+    <label>Private key or password
+      <textarea name="ssh_secret" rows="4" autocomplete="off" placeholder="Same key must work on every node: the monitor logs in to each one."></textarea>
+    </label>
+    <label class="check"><input type="checkbox" name="use_sudo" {{ 'checked' if f.get('use_sudo') }}> Run everything with <code>sudo -n</code></label>
+    <p class="muted small">Leave sudo off for a docker-group user: only the Gluster and keepalived reads retry with <code>sudo -n</code> (they need root).</p>
+    <button class="btn primary">Discover (read-only)</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>What discovery does</h2>
+  <p>It SSHes to that one manager and only <b>reads</b>:</p>
+  <ul>
+    <li><code>docker node inspect</code>: nodes, roles, IPs, labels, leader</li>
+    <li><code>docker service ls</code>, <code>docker stack ls</code>, overlay and macvlan networks</li>
+    <li><code>gluster peer status</code> / <code>volume info</code>, <code>findmnt</code> for the FUSE mounts</li>
+    <li><code>/etc/keepalived/*.conf</code> for VRRP instances and VIPs (passwords are read past and never stored)</li>
+  </ul>
+  <p>No create, update, rm, set, start or stop. Ever. You get a preview before anything is saved,
+     and the imported client has builds <b>locked</b> so the Build tab can't "helpfully" rebuild a cluster that already works.</p>
+</section>
+</div>
+{% endblock %}

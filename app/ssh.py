@@ -38,6 +38,7 @@ def _load_pkey(text):
 class Session:
     def __init__(self, ip, port, user, auth, secret, pinned_key="", use_sudo=False, timeout=8):
         self.ip = ip
+        self.user = user
         self.use_sudo = use_sudo and user != "root"
         self.policy = _PinPolicy(pinned_key)
         self.client = paramiko.SSHClient()
