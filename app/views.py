@@ -504,11 +504,20 @@ def _status_payload(cid):
         "config": {"vip": cfg["keepalived"]["vip"] if cfg["keepalived"]["enabled"] else None,
                    "vips": [{"vip": v, "label": _vip_label(cfg, v)} for v in monitor.vip_list(cfg)],
                    "volumes": monitor.volumes_to_watch(cfg) if cfg["gluster"]["enabled"] else [],
+                   "mounts": _mount_volumes(cfg) if cfg["gluster"]["enabled"] else [],
                    "imported": cfg.get("imported"),
                    "gluster": cfg["gluster"]["enabled"], "volume": cfg["gluster"]["volume"],
                    "macvlans": cfg.get("macvlans", []), "vrfs": cfg.get("vrfs", []),
                    "networks": cfg.get("networks", [])},
     }
+
+
+def _mount_volumes(cfg):
+    """[{"mount": "/mnt/gluster", "volume": "swarmdata"}] for the capacity table."""
+    g = cfg["gluster"]
+    known = {m.get("target"): m.get("volume") for m in (cfg.get("imported") or {}).get("mounts", [])}
+    known.setdefault(g["mount_point"], g["volume"])
+    return [{"mount": mp, "volume": known.get(mp, "")} for mp in monitor.mount_points(cfg)]
 
 
 def _vip_label(cfg, vip):

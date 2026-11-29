@@ -348,3 +348,15 @@ def test_gluster_reads_run_on_one_host_at_a_time(monkeypatch):
     assert st["gluster"]["source"] == "SWARM-02"
     assert set(st["gluster"]["volstatus"]) == {"swarmdata", "swarmdb"}
     assert not any(ip == "10.40.45.202" for ip, _ in calls), "kept asking after a complete answer"
+
+
+def test_parse_host_capacity():
+    r = monitor.parse_host("GSIZE /mnt/gluster 1000 250 750\nGSIZE /mnt/gluster-db 1000 100 900\n"
+                           "BRICK 2000 1500 500\n")
+    assert r["gsize"]["/mnt/gluster"] == {"total": 1000, "used": 250, "avail": 750}
+    assert r["brick_disk"]["used"] == 1500
+
+
+def test_host_cmd_has_capacity_and_brick_root():
+    assert "GSIZE" in monitor.HOST_CMD and "__BRICK__" in monitor.HOST_CMD
+    assert not importer.WRITE_VERBS.search(monitor.HOST_CMD)
