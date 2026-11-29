@@ -25,6 +25,34 @@ def login_required(view):
     return wrapped
 
 
+# Endpoints a user who still has the factory password may reach. Everything else bounces to the
+# password change page, including the JSON APIs.
+_FORCED_CHANGE_OK = {"main.login", "main.logout", "main.change_password", "main.healthz", "static"}
+
+
+@bp.before_app_request
+def _force_password_change():
+    if session.get("uid") and session.get("must_change_pw") \
+            and request.endpoint not in _FORCED_CHANGE_OK:
+        if request.path.startswith("/api/"):
+            return jsonify(error="password change required"), 403
+        return redirect(url_for("main.change_password"))
+    return None
+
+
+def _check_new_password(new, confirm, current_hash, username):
+    """Return an error message, or None when the new password is acceptable."""
+    if new != confirm:
+        return "The two new passwords do not match."
+    if len(new) < 12:
+        return "New password needs at least 12 characters."
+    if new.lower() in {"admin", username.lower(), "password", "adminadmin12", "administrator"}:
+        return "Nice try. Pick something a botnet won't guess first."
+    if check_password_hash(current_hash, new):
+        return "That's the password you already have. Pick a new one."
+    return None
+
+
 def _client(cid):
     row = get_db().execute("SELECT * FROM clients WHERE id=?", (cid,)).fetchone()
     if row is None:
@@ -56,6 +84,10 @@ def login():
             session.clear()
             session["uid"] = user["id"]
             session["user"] = user["username"]
+            if user["must_change_pw"]:
+                session["must_change_pw"] = True
+                flash("First login: set your own password before the fun starts.", "ok")
+                return redirect(url_for("main.change_password"))
             nxt = request.args.get("next", "")
             return redirect(nxt if nxt.startswith("/") and not nxt.startswith("//")
                             else url_for("main.clients"))
@@ -72,6 +104,30 @@ def logout():
     return redirect(url_for("main.login"))
 
 
+@bp.route("/welcome/password", methods=["GET", "POST"])
+@login_required
+def change_password():
+    """Forced first-login password change. Already logged in with admin/admin, so no 'current'."""
+    if not session.get("must_change_pw"):
+        return redirect(url_for("main.account"))
+    if request.method == "POST":
+        db = get_db()
+        user = db.execute("SELECT * FROM users WHERE id=?", (session["uid"],)).fetchone()
+        new = request.form.get("new", "")
+        err = _check_new_password(new, request.form.get("confirm", ""), user["password_hash"],
+                                  user["username"])
+        if err:
+            flash(err, "error")
+        else:
+            db.execute("UPDATE users SET password_hash=?, must_change_pw=0 WHERE id=?",
+                       (generate_password_hash(new), user["id"]))
+            db.commit()
+            session.pop("must_change_pw", None)
+            flash("Password set. admin/admin is dead, long live you.", "ok")
+            return redirect(url_for("main.clients"))
+    return render_template("change_password.html")
+
+
 @bp.route("/account", methods=["GET", "POST"])
 @login_required
 def account():
@@ -81,13 +137,16 @@ def account():
         new = request.form.get("new", "")
         if not check_password_hash(user["password_hash"], request.form.get("current", "")):
             flash("Current password is wrong.", "error")
-        elif len(new) < 12:
-            flash("New password needs at least 12 characters.", "error")
         else:
-            db.execute("UPDATE users SET password_hash=? WHERE id=?",
-                       (generate_password_hash(new), user["id"]))
-            db.commit()
-            flash("Password changed.", "ok")
+            err = _check_new_password(new, request.form.get("confirm", new), user["password_hash"],
+                                      user["username"])
+            if err:
+                flash(err, "error")
+            else:
+                db.execute("UPDATE users SET password_hash=?, must_change_pw=0 WHERE id=?",
+                           (generate_password_hash(new), user["id"]))
+                db.commit()
+                flash("Password changed.", "ok")
     return render_template("account.html")
 
 

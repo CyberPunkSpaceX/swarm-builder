@@ -1,7 +1,9 @@
 import os
 import secrets
 
-from flask import Flask
+import click
+from flask import Flask, current_app
+from flask.cli import with_appcontext
 from flask_wtf.csrf import CSRFProtect
 from werkzeug.security import generate_password_hash
 
@@ -44,6 +46,7 @@ def create_app(test_config=None):
 
     from .views import bp
     app.register_blueprint(bp)
+    app.cli.add_command(reset_admin)
 
     if app.config["START_POLLER"]:
         from . import monitor
@@ -61,23 +64,49 @@ def _persistent_secret(data_dir):
         return fh.read().strip()
 
 
+DEFAULT_ADMIN_USER = "admin"
+DEFAULT_ADMIN_PASSWORD = "admin"
+
+
 def _ensure_admin(app):
+    """Create the first account on an empty database.
+
+    No password supplied: the factory login is admin / admin and the app forces a password change
+    before anything else works. A password supplied via ADMIN_PASSWORD_FILE / ADMIN_PASSWORD is used
+    as-is (the operator already picked it). A database that already has users is never touched.
+    """
     conn = db.connect(app.config["DATABASE"])
     try:
         if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
             return
         pw = (_read_secret(os.environ.get("ADMIN_PASSWORD_FILE"))
               or os.environ.get("ADMIN_PASSWORD"))
+        must_change = 0
         if not pw:
-            pw = secrets.token_urlsafe(14)
-            path = os.path.join(app.config["DATA_DIR"], "initial-admin-password")
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(pw + "\n")
-            app.logger.warning("No ADMIN_PASSWORD_FILE given. Generated admin password saved to %s", path)
-        user = os.environ.get("ADMIN_USER", "admin")
-        conn.execute("INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                     (user, generate_password_hash(pw)))
+            pw, must_change = DEFAULT_ADMIN_PASSWORD, 1
+            app.logger.warning("Fresh install: log in as admin / admin and set a real password. "
+                               "Do it before exposing this app anywhere.")
+        user = os.environ.get("ADMIN_USER", DEFAULT_ADMIN_USER)
+        conn.execute("INSERT INTO users (username, password_hash, must_change_pw) VALUES (?, ?, ?)",
+                     (user, generate_password_hash(pw), must_change))
         conn.commit()
     finally:
         conn.close()
+
+
+@click.command("reset-admin")
+@with_appcontext
+def reset_admin():
+    """Forgot the password? Put the admin account back on admin/admin with a forced change."""
+    conn = db.connect(current_app.config["DATABASE"])
+    try:
+        user = os.environ.get("ADMIN_USER", DEFAULT_ADMIN_USER)
+        cur = conn.execute("UPDATE users SET password_hash=?, must_change_pw=1 WHERE username=?",
+                           (generate_password_hash(DEFAULT_ADMIN_PASSWORD), user))
+        if not cur.rowcount:
+            conn.execute("INSERT INTO users (username, password_hash, must_change_pw) VALUES (?, ?, 1)",
+                         (user, generate_password_hash(DEFAULT_ADMIN_PASSWORD)))
+        conn.commit()
+    finally:
+        conn.close()
+    click.echo(f"{user} is back on admin / admin. Log in and set a new password right away.")

@@ -5,6 +5,7 @@
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <label>Current password <input name="current" type="password" autocomplete="current-password" required></label>
   <label>New password (12+ chars) <input name="new" type="password" autocomplete="new-password" minlength="12" required></label>
+  <label>Type it again <input name="confirm" type="password" autocomplete="new-password" minlength="12" required></label>
   <button class="btn primary">Change password</button>
 </form>
 {% endblock %}

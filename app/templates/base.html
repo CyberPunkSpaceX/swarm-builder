@@ -10,7 +10,7 @@
 <body>
 <header class="top">
   <a class="brand" href="{{ url_for('main.clients') }}"><span class="logo">&#x2B22;</span> Swarm Builder</a>
-  {% if session.uid %}
+  {% if session.uid and not session.must_change_pw %}
   <nav>
     <a href="{{ url_for('main.clients') }}">Clients</a>
     <a href="{{ url_for('main.account') }}">{{ session.user }}</a>
