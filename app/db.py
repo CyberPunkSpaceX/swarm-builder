@@ -8,7 +8,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
     username TEXT UNIQUE NOT NULL,
-    password_hash TEXT NOT NULL
+    password_hash TEXT NOT NULL,
+    must_change_pw INTEGER NOT NULL DEFAULT 0   -- 1 = still on the factory admin/admin
 );
 CREATE TABLE IF NOT EXISTS clients (
     id INTEGER PRIMARY KEY,
@@ -68,6 +69,11 @@ def close_db(_exc=None):
 def init_db(path):
     conn = connect(path)
     conn.executescript(SCHEMA)
+    # Upgrade older databases in place. Existing users keep their password and are never forced
+    # to change it (DEFAULT 0), so a running install is not kicked back to admin/admin.
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+    if "must_change_pw" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN must_change_pw INTEGER NOT NULL DEFAULT 0")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.commit()
     conn.close()

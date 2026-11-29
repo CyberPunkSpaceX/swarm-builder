@@ -7,18 +7,20 @@ services:
   app:
     image: ghcr.io/cyberpunkspacex/swarm-builder:latest
     ports:
-      - "8089:8000"
+      - "8090:8000"
     environment:
       DATA_DIR: /data
       MASTER_KEY_FILE: /run/secrets/swarmbuilder_master_key
       SECRET_KEY_FILE: /run/secrets/swarmbuilder_flask_secret
-      ADMIN_PASSWORD_FILE: /run/secrets/swarmbuilder_admin_password
+      # First login is admin / admin with a forced password change.
+      # To skip that and pre-set the password instead, create the secret and uncomment the 3 admin_password lines in this file:
+      # ADMIN_PASSWORD_FILE: /run/secrets/swarmbuilder_admin_password
       POLL_INTERVAL: "30"
       COOKIE_SECURE: "1"
     secrets:
       - swarmbuilder_master_key
       - swarmbuilder_flask_secret
-      - swarmbuilder_admin_password
+      # - swarmbuilder_admin_password
     volumes:
       - swarmbuilder_data:/data
     deploy:
@@ -37,5 +39,5 @@ secrets:
     external: true
   swarmbuilder_flask_secret:
     external: true
-  swarmbuilder_admin_password:
-    external: true
+  # swarmbuilder_admin_password:
+  #   external: true
