@@ -13,7 +13,7 @@ Multi-client (MSP style): log in, pick a client, see its network map and live sw
 1. [What it does](#what-it-does)
 2. [Install](#1-install)
 3. [First login (admin / admin)](#2-first-login-admin--admin)
-4. [Add a client](#3-add-a-client)
+4. [Add a client](#3-add-a-client) · [Import a swarm you already run](#import-a-swarm-you-already-run)
 5. [Hosts and SSH](#4-hosts-and-ssh)
 6. [Build a swarm](#5-build-a-swarm)
 7. [GlusterFS shared storage](#6-glusterfs-shared-storage)
@@ -111,6 +111,29 @@ Click **+ New client**, type a name (and notes if you like), and click **Create*
 **Hosts & SSH** page. Once you have a few, the clients page shows a health light per client:
 
 ![Clients page with two demo clients](docs/img/04-clients.png)
+
+### Import a swarm you already run
+
+Already have a swarm (built by hand, by a script, by a past version of you at 2 AM)? Don't rebuild it,
+import it. On the **Clients** page click **Import existing swarm**, then:
+
+1. Type a **client name** and the IP of **any manager** node.
+2. Fill in the **SSH user**, port and the **private key** (or password). Use a key that works on *every* node:
+   the monitor logs in to each one, not just the manager you typed.
+3. Leave **sudo** off if the user is in the `docker` group. Gluster and keepalived need root to read,
+   so only those reads retry with `sudo -n` (the user needs passwordless sudo for that).
+4. Click **Discover (read-only)**. The app SSHes to that manager and only *reads*: nodes, roles, IPs, labels,
+   services, stacks, overlay/macvlan networks, Gluster peers/volumes/bricks, the FUSE mounts, and the VRRP
+   instances and VIPs in `/etc/keepalived/*.conf`. The keepalived password is read past and never stored.
+5. Review the preview: untick any node you don't want, read the **Heads up** box (odd things it noticed),
+   then click **Save as client**.
+
+You land on the dashboard and the first poll starts right away. Every VIP gets a row showing which node holds it,
+and every started Gluster volume and mount is watched, not just one.
+
+An imported client has **builds locked**: the Build tab shows what discovery found but won't run anything,
+so nobody "helpfully" rebuilds a cluster that already works. If you really want the builder to manage it,
+go to **Hosts & SSH > Danger zone**, type the client name and click **Unlock builds**.
 
 ## 4. Hosts and SSH
 
@@ -235,7 +258,7 @@ steps are skipped. One build per client at a time.
 The client's **Dashboard** is the screenshot at the top of this page. It refreshes every 30 seconds
 (or click **Refresh now**) and shows:
 
-- **Overall / Swarm / GlusterFS / Hosts** lights. Green ok, amber warn, red down, grey off/unknown.
+- **Overall / Swarm / GlusterFS / Hosts / VIPs** lights (VIPs only when keepalived is on). Green ok, amber warn, red down, grey off/unknown.
 - **Network map**: the LAN, every node (green ok, amber warn, red unreachable), its CPU/RAM/disk bars,
   which node holds the **VIP**, dashed links to the Gluster volume, and chips for overlay/macvlan/VRF networks.
 - **Swarm nodes and services**: node status, manager role (Leader/Reachable/Unreachable),
@@ -303,6 +326,7 @@ Environment variables:
 | --- | --- |
 | `app/builder.py` | plan generation, validation, HA report, build runner |
 | `app/monitor.py` | SSH poller + parsers for docker / gluster XML / host stats |
+| `app/importer.py` | read-only discovery of an existing swarm (import) |
 | `app/addons.py` | stack files for NPM, Portainer, Dozzle, Uptime Kuma |
 | `app/ssh.py` | paramiko wrapper with host key pinning |
 | `app/views.py` | routes, login, forced first-login password change |

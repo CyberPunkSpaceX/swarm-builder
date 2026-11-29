@@ -17,7 +17,7 @@ HOST_CMD = (
     "df -B1 --output=size,avail / | tail -1 | awk '{print \"DISK\",$1,$2}'; "
     "echo UP $(cut -d. -f1 /proc/uptime); "
     "echo SWARM $(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null || echo none); "
-    "(mountpoint -q __MP__ && echo MOUNT yes || echo MOUNT no); "
+    "for mp in __MPS__; do (mountpoint -q \"$mp\" && echo MOUNT \"$mp\" yes || echo MOUNT \"$mp\" no); done; "
     "(systemctl is-active glusterd 2>/dev/null | sed 's/^/GLUSTERD /' || true); "
     "(systemctl is-active keepalived 2>/dev/null | sed 's/^/KEEPALIVED /' || true); "
     "ip -4 -o addr show | awk '{print \"ADDR\",$4}'"
@@ -25,7 +25,7 @@ HOST_CMD = (
 
 
 def parse_host(out):
-    r = {"addrs": []}
+    r = {"addrs": [], "mounts": {}}
     for line in out.splitlines():
         parts = line.split()
         if not parts:
@@ -47,7 +47,11 @@ def parse_host(out):
             elif k == "SWARM":
                 r["swarm"] = v[0] if v else "none"
             elif k == "MOUNT":
-                r["gluster_mounted"] = v[0] == "yes"
+                if len(v) == 1:          # old single-mount format: "MOUNT yes"
+                    r["mounts"]["?"] = v[0] == "yes"
+                else:
+                    r["mounts"][v[0]] = v[-1] == "yes"
+                r["gluster_mounted"] = all(r["mounts"].values())
             elif k == "GLUSTERD":
                 r["glusterd"] = v[0]
             elif k == "KEEPALIVED":
@@ -136,9 +140,40 @@ def parse_heal(out):
     return total
 
 
+def mount_points(cfg):
+    g = cfg["gluster"]
+    return g.get("mounts") or [g["mount_point"]]
+
+
+def volumes_to_watch(cfg):
+    g = cfg["gluster"]
+    return g.get("monitor_volumes") or [g["volume"]]
+
+
+def vip_list(cfg):
+    """All VIPs to track: the builder's one VIP plus any imported/extra ones."""
+    k = cfg["keepalived"]
+    if not k.get("enabled"):
+        return []
+    vips = [v["vip"] for v in k.get("vips") or [] if v.get("vip")]
+    if k.get("vip") and k["vip"] not in vips:
+        vips.insert(0, k["vip"])
+    return vips
+
+
+def _read(s, cmd, timeout):
+    """Run a read; gluster wants root, so a non-root user without use_sudo retries via sudo -n."""
+    code, out, err = s.run(cmd, timeout=timeout)
+    if code != 0 and not s.use_sudo and s.user != "root":
+        code, out, err = s.run(f"sudo -n {cmd}", timeout=timeout, sudo=False)
+    return code, out, err
+
+
 def collect(client, hosts, cfg, secret, pin_cb=None):
-    mp = cfg["gluster"]["mount_point"]
-    result = {"ts": time.time(), "hosts": {}, "swarm": {}, "gluster": {}, "vip": None}
+    mps = " ".join(shlex.quote(m) for m in mount_points(cfg))
+    vips = vip_list(cfg)
+    result = {"ts": time.time(), "hosts": {}, "swarm": {}, "gluster": {}, "vip": None,
+              "vips": {v: None for v in vips}}
 
     def one(h):
         info = {"reachable": False}
@@ -146,7 +181,7 @@ def collect(client, hosts, cfg, secret, pin_cb=None):
             with ssh.open_for(client, h, secret, timeout=5) as s:
                 if s.new_host_key and pin_cb:
                     pin_cb(h["id"], s.new_host_key)
-                code, out, err = s.run(HOST_CMD.replace("__MP__", shlex.quote(mp)), timeout=20)
+                code, out, err = s.run(HOST_CMD.replace("__MPS__", mps), timeout=20)
                 info.update(parse_host(out))
                 info["reachable"] = True
                 extra = {}
@@ -156,16 +191,20 @@ def collect(client, hosts, cfg, secret, pin_cb=None):
                     extra["nodes"] = parse_json_lines(nodes)
                     extra["services"] = parse_json_lines(svcs)
                 if h["gluster"] and info.get("glusterd") == "active":
-                    _, peers, _ = s.run("gluster peer status --xml", timeout=20)
-                    _, vinfo, _ = s.run("gluster volume info --xml", timeout=20)
-                    _, vstat, _ = s.run("gluster volume status all --xml", timeout=30)
+                    _, peers, _ = _read(s, "gluster peer status --xml", 20)
+                    _, vinfo, _ = _read(s, "gluster volume info --xml", 20)
+                    _, vstat, _ = _read(s, "gluster volume status all --xml", 30)
                     extra["peers"] = parse_peers(peers)
                     extra["volumes"] = parse_volinfo(vinfo)
                     extra["volstatus"] = parse_volstatus(vstat)
-                    vol = cfg["gluster"]["volume"]
-                    if any(v["name"] == vol for v in extra["volumes"]):
-                        _, heal, _ = s.run(f"gluster volume heal {vol} info", timeout=30)
-                        extra["heal_pending"] = parse_heal(heal)
+                    names = {v["name"] for v in extra["volumes"]}
+                    heal = {}
+                    for vol in volumes_to_watch(cfg):
+                        if vol in names:
+                            _, hout, _ = _read(s, f"gluster volume heal {shlex.quote(vol)} info", 30)
+                            heal[vol] = parse_heal(hout)
+                    extra["heal"] = heal
+                    extra["heal_pending"] = sum(heal.values()) if heal else None
                 info["_extra"] = extra
         except Exception as e:  # noqa: BLE001
             info["error"] = f"{type(e).__name__}: {e}"[:200]
@@ -183,18 +222,21 @@ def collect(client, hosts, cfg, secret, pin_cb=None):
                                "source": h["name"]}
         if "volumes" in extra and not result["gluster"]:
             result["gluster"] = {k: extra.get(k) for k in
-                                 ("peers", "volumes", "volstatus", "heal_pending")}
+                                 ("peers", "volumes", "volstatus", "heal", "heal_pending")}
             result["gluster"]["source"] = h["name"]
-        vip = cfg["keepalived"]["vip"]
-        if vip and vip in info.get("addrs", []):
-            result["vip"] = h["name"]
+        for vip in vips:
+            if vip in info.get("addrs", []):
+                result["vips"][vip] = h["name"]
+        if vips and result["vips"].get(vips[0]):
+            result["vip"] = result["vips"][vips[0]]
     return result
 
 
 def summarize(status, hosts, cfg):
     """Traffic-light summary for the dashboard and client list."""
     if not status:
-        return {"overall": "unknown", "swarm": "unknown", "gluster": "unknown", "hosts": "unknown"}
+        return {"overall": "unknown", "swarm": "unknown", "gluster": "unknown", "hosts": "unknown",
+                "vips": "unknown"}
     hs = status["hosts"]
     up = sum(1 for h in hosts if hs.get(h["id"], {}).get("reachable"))
     host_state = "ok" if up == len(hosts) else ("down" if up == 0 else "warn")
@@ -211,19 +253,29 @@ def summarize(status, hosts, cfg):
         gl_state = "off"
     else:
         gl = status.get("gluster") or {}
-        vol = cfg["gluster"]["volume"]
-        bricks = (gl.get("volstatus") or {}).get(vol, [])
+        vs = gl.get("volstatus") or {}
+        bricks = [b for vol in volumes_to_watch(cfg) for b in vs.get(vol, [])]
+        missing = [vol for vol in volumes_to_watch(cfg) if not vs.get(vol)]
         peers = gl.get("peers") or []
         if not bricks:
             gl_state = "down"
+        elif missing:
+            gl_state = "warn"
         elif all(b["online"] for b in bricks) and all(p["connected"] for p in peers) \
                 and not gl.get("heal_pending"):
             gl_state = "ok"
         else:
             gl_state = "warn"
-    states = [host_state, swarm_state] + ([gl_state] if gl_state != "off" else [])
+    vips = vip_list(cfg)
+    held = status.get("vips") or {}
+    if vips and any(not held.get(v) for v in vips):
+        vip_state = "down" if not any(held.get(v) for v in vips) else "warn"
+    else:
+        vip_state = "ok" if vips else "off"
+    states = [host_state, swarm_state] + ([vip_state] if vip_state != "off" else []) + ([gl_state] if gl_state != "off" else [])
     overall = "down" if "down" in states else ("warn" if "warn" in states else "ok")
-    return {"overall": overall, "swarm": swarm_state, "gluster": gl_state, "hosts": host_state}
+    return {"overall": overall, "swarm": swarm_state, "gluster": gl_state, "hosts": host_state,
+            "vips": vip_state}
 
 
 def get(client_id):

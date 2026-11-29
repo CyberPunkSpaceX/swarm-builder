@@ -75,8 +75,14 @@ class PlanError(ValueError):
     pass
 
 
+LOCKED_MSG = ("Imported cluster: builds are locked so nothing here can change it by accident. "
+              "Unlock under Hosts & SSH if you really want the builder to manage it.")
+
+
 def validate(hosts, cfg):
     errors = []
+    if cfg.get("build_locked"):
+        errors.append(LOCKED_MSG)
     managers = [h for h in hosts if h["role"] == "manager"]
     if not hosts:
         errors.append("Add at least one host.")

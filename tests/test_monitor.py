@@ -67,5 +67,5 @@ def test_summarize():
               "swarm": {"nodes": [{"Status": "Ready", "ManagerStatus": "Leader"}]},
               "gluster": {"volstatus": {"gv0": [{"brick": "a:/b", "online": True}]}, "peers": []}}
     s = monitor.summarize(status, hosts, cfg)
-    assert s == {"overall": "warn", "swarm": "ok", "gluster": "ok", "hosts": "warn"}
+    assert s == {"overall": "warn", "swarm": "ok", "gluster": "ok", "hosts": "warn", "vips": "off"}
     assert monitor.summarize(None, hosts, cfg)["overall"] == "unknown"

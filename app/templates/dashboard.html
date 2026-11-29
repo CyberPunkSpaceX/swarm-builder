@@ -9,6 +9,7 @@
   <div class="tile" data-k="swarm"><span class="dot"></span><div><b>Swarm</b><span class="v">…</span></div></div>
   <div class="tile" data-k="gluster"><span class="dot"></span><div><b>GlusterFS</b><span class="v">…</span></div></div>
   <div class="tile" data-k="hosts"><span class="dot"></span><div><b>Hosts</b><span class="v">…</span></div></div>
+  {% if cfg.keepalived.enabled %}<div class="tile" data-k="vips"><span class="dot"></span><div><b>VIPs</b><span class="v">…</span></div></div>{% endif %}
   <div class="spacer"></div>
   <span class="muted small" id="age">never polled</span>
   <button class="btn" id="refresh">Refresh now</button>
@@ -35,6 +36,10 @@
     <table id="bricks"><thead><tr><th>Brick</th><th>Online</th></tr></thead><tbody></tbody></table>
     <h3>Peers</h3>
     <table id="peers"><thead><tr><th>Peer</th><th>State</th></tr></thead><tbody></tbody></table>
+    {% if cfg.keepalived.enabled %}
+    <h3>Keepalived VIPs</h3>
+    <table id="vips"><thead><tr><th>VIP</th><th>Instance</th><th>Held by</th></tr></thead><tbody></tbody></table>
+    {% endif %}
   </section>
 </div>
 

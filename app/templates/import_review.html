@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Review import · Swarm Builder{% endblock %}
+{% block body %}
+{% set cfg = data.config %}{% set imp = cfg.imported %}{% set g = cfg.gluster %}{% set k = cfg.keepalived %}
+<h1><a class="muted" href="{{ url_for('main.clients') }}">Clients</a> / Import "{{ sf.name }}"</h1>
+<p class="muted">Found via {{ imp.via or data.manager_ip }} ({{ data.manager_ip }}), swarm {{ imp.cluster_id }}. Nothing has been saved yet.</p>
+
+{% if data.warnings or data.notes %}
+<section class="card">
+  <h2>Heads up</h2>
+  <ul class="errors">{% for w in data.warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+  {% if data.notes %}<p class="muted small">Commands that failed: {{ data.notes|join('; ') }}</p>{% endif %}
+</section>
+{% endif %}
+
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<section class="card">
+  <h2>Nodes ({{ data.hosts|length }})</h2>
+  <table>
+    <thead><tr><th>Import</th><th>Node</th><th>IP</th><th>Role</th><th>State</th><th>Brick</th><th>Labels</th><th>Engine</th></tr></thead>
+    <tbody>
+    {% for h in data.hosts %}
+      <tr>
+        <td><input type="checkbox" name="host" value="{{ h.ip }}" checked></td>
+        <td>{{ h.name }}{% if h.leader %} <span class="pill ok">Leader</span>{% endif %}</td>
+        <td><code>{{ h.ip }}</code></td>
+        <td>{{ h.role }}</td>
+        <td>{{ h.state }} / {{ h.availability }}</td>
+        <td>{{ 'yes' if h.gluster else '–' }}</td>
+        <td class="small">{% for lk, lv in h.labels.items() %}<code>{{ lk }}={{ lv }}</code> {% endfor %}</td>
+        <td class="muted small">{{ h.engine }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<div class="cols">
+<section class="card">
+  <h2>GlusterFS</h2>
+  {% if g.enabled %}
+    <p>Main volume <b>{{ g.volume }}</b> ({{ g.type }}{% if g.type == 'replica' %} {{ g.replica }}{% if g.arbiter %} arbiter{% endif %}{% endif %}) at <code>{{ g.mount_point }}</code>.</p>
+    <table><thead><tr><th>Volume</th><th>Type</th><th>Status</th><th>Bricks</th></tr></thead><tbody>
+    {% for v in imp.volumes %}<tr><td>{{ v.name }}</td><td>{{ v.type }}{% if v.replica %} ×{{ v.replica }}{% endif %}</td><td>{{ v.status }}</td><td class="small">{{ v.bricks|join(', ') }}</td></tr>{% endfor %}
+    </tbody></table>
+    <p class="muted small">Monitored: {{ g.monitor_volumes|join(', ') }} · mounts checked on every host: {{ g.mounts|join(', ') }}</p>
+  {% else %}<p class="muted">No Gluster found.</p>{% endif %}
+</section>
+<section class="card">
+  <h2>Keepalived VIPs</h2>
+  {% if k.vips %}
+    <table><thead><tr><th>VIP</th><th>Instance</th><th>VRID</th><th>Interface</th><th>Tracks</th></tr></thead><tbody>
+    {% for v in k.vips %}<tr><td><code>{{ v.vip }}</code></td><td>{{ v.instance }}</td><td>{{ v.router_id }}</td><td>{{ v.interface }}</td><td class="small">{{ v.track|join(', ') }}</td></tr>{% endfor %}
+    </tbody></table>
+    <p class="muted small">The VRRP password was not copied. The dashboard shows which node holds each VIP.</p>
+  {% else %}<p class="muted">No keepalived VIPs found.</p>{% endif %}
+</section>
+</div>
+
+<div class="cols">
+<section class="card">
+  <h2>Stacks ({{ imp.stacks|length }}) · services ({{ imp.service_count }})</h2>
+  <div class="pills">{% for s in imp.stacks %}<span class="pill">{{ s.name }} ({{ s.services }})</span>{% endfor %}</div>
+</section>
+<section class="card">
+  <h2>Networks</h2>
+  <div class="pills">
+    {% for n in cfg.networks %}<span class="pill">overlay {{ n.name }}{% if n.subnet %} {{ n.subnet }}{% endif %}</span>{% endfor %}
+    {% for m in cfg.macvlans %}<span class="pill mac">macvlan {{ m.name }} {{ m.subnet }} on {{ m.parent }}</span>{% endfor %}
+  </div>
+  {% if imp.stack_networks %}<p class="muted small">Plus {{ imp.stack_networks|length }} stack-owned networks (managed by their stacks, not listed above).</p>{% endif %}
+</section>
+</div>
+
+<section class="card">
+  <div class="row wrap">
+    <button class="btn primary big">Save as client</button>
+    <a class="btn" href="{{ url_for('main.client_import') }}">Start over</a>
+    <span class="muted small">Saves to this app only. Builds stay locked for this client.</span>
+  </div>
+</section>
+</form>
+{% endblock %}

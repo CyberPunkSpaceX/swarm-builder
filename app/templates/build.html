@@ -4,6 +4,14 @@
 {% block body %}
 {% include "_client_nav.html" %}
 {% set g = cfg.gluster %}{% set k = cfg.keepalived %}
+{% if cfg.build_locked %}
+<section class="card dangerzone">
+  <h2>Builds are locked</h2>
+  <p>This client was imported from a running swarm{% if cfg.imported %} ({{ cfg.imported.at }}, via {{ cfg.imported.from }}){% endif %}.
+     The options below are what discovery found; you can browse them, but nothing runs until you unlock builds under
+     <a href="{{ url_for('main.client_settings', cid=c.id) }}">Hosts &amp; SSH</a>. A cluster that works is a cluster you leave alone.</p>
+</section>
+{% endif %}
 
 <section class="card ha">
   <h2>HA report card</h2>
