@@ -135,6 +135,8 @@ An imported client has **builds locked**: the Build tab shows what discovery fou
 so nobody "helpfully" rebuilds a cluster that already works. If you really want the builder to manage it,
 go to **Hosts & SSH > Danger zone**, type the client name and click **Unlock builds**.
 
+Prefer the terminal? Inside the app container: `flask --app "app:create_app()" import-swarm --name Homelab --manager 10.40.45.200 --user swarmbuilder --key-file -` (set `START_POLLER=0`, pipe the key on stdin so it never touches disk).
+
 ## 4. Hosts and SSH
 
 ![Client settings: SSH and hosts](docs/img/05-client-settings.png)

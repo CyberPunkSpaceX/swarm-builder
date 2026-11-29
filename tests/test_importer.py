@@ -277,3 +277,19 @@ def test_parse_host_multi_mount():
     r = monitor.parse_host("MOUNT /mnt/gluster yes\nMOUNT /mnt/gluster-db no\n")
     assert r["mounts"] == {"/mnt/gluster": True, "/mnt/gluster-db": False}
     assert r["gluster_mounted"] is False
+
+
+def test_cli_import(app, monkeypatch):  # noqa: F811
+    def fake(ip, port, user, auth, secret, use_sudo=False):
+        assert secret == "KEY\n" and user == "swarmbuilder"
+        d = importer.assemble(raw(), ip)
+        d.update(notes=[], manager_ip=ip, manager_host_key="")
+        return d
+    monkeypatch.setattr(importer, "discover", fake)
+    r = app.test_cli_runner().invoke(args=["import-swarm", "--name", "Homelab", "--manager", "10.40.45.200",
+                                           "--user", "swarmbuilder", "--key-file", "-"], input="KEY\n")
+    assert r.exit_code == 0, r.output
+    assert "SWARM-03" in r.output and "10.40.45.211" in r.output and "swarmdb" in r.output
+    r = app.test_cli_runner().invoke(args=["import-swarm", "--name", "Homelab", "--manager", "10.40.45.200",
+                                           "--key-file", "-"], input="KEY\n")
+    assert r.exit_code != 0 and "already exists" in r.output
