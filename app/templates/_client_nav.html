@@ -4,6 +4,7 @@
     <a href="{{ url_for('main.dashboard', cid=c.id) }}" class="{{ 'on' if tab == 'dash' }}">Dashboard</a>
     <a href="{{ url_for('main.build', cid=c.id) }}" class="{{ 'on' if tab == 'build' }}">Build</a>
     <a href="{{ url_for('main.repair', cid=c.id) }}" class="{{ 'on' if tab == 'repair' }}">Repair</a>
+    <a href="{{ url_for('main.updates_page', cid=c.id) }}" class="{{ 'on' if tab == 'updates' }}">Updates</a>
     <a href="{{ url_for('main.client_settings', cid=c.id) }}" class="{{ 'on' if tab == 'settings' }}">Hosts &amp; SSH</a>
   </nav>
 </div>

@@ -10,9 +10,10 @@ import re
 import secrets
 import shlex
 import threading
+import time
 from dataclasses import dataclass, field
 
-from . import crypto, db, selfheal, ssh
+from . import crypto, db, selfheal, ssh, updates
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]+$")
@@ -58,6 +59,14 @@ def default_config():
             "interval": 60,          # seconds between runs
             "force_update": True,    # managers: docker service update --force stale services
         },
+        # Update checker + rolling upgrade (app/updates.py)
+        "updates": {
+            "reboot": "needed",          # needed | always
+            "converge_timeout": 600,     # s for services to settle elsewhere after a drain
+            "heal_timeout": 3600,        # s for Gluster heals after a host comes back
+            "only_hosts": [],            # empty = every host
+            "unlocked": False,           # imported clients: upgrades allowed, builds still locked
+        },
         "addons": {
             "npm": False,
             "portainer": False,
@@ -76,6 +85,8 @@ class Step:
     capture: str = ""     # store stdout under this name for later {placeholders}
     timeout: int = 600
     secret_vars: list = field(default_factory=list)
+    reboot_wait: bool = False   # step may reboot the host: when it prints REBOOTING, wait for it
+    skip_msg: str = "already done, skipped"
 
 
 class PlanError(ValueError):
@@ -498,9 +509,15 @@ def _addon_steps(cfg, leader):
     return steps
 
 
-def render(cmd, values, mask=True, secret_vars=()):
+def render(cmd, values, mask=True, secret_vars=(), known=None):
+    """Fill {placeholders} from captured values. Only names that some step captures (or that are in
+    values) count as placeholders; anything else in braces is left alone, so shell and Perl such as
+    $nrconf{override_rc} survive untouched. known=None means "values plus any {name}" (old behaviour
+    for callers that pass no plan)."""
     def sub(m):
         key = m.group(1)
+        if known is not None and key not in values and key not in known:
+            return m.group(0)
         if key not in values:
             return f"<{key}>"
         if mask and key in secret_vars:
@@ -509,9 +526,14 @@ def render(cmd, values, mask=True, secret_vars=()):
     return re.sub(r"\{([a-z_0-9]+)\}", sub, cmd)
 
 
+def captures(steps):
+    return {s.capture for s in steps if s.capture}
+
+
 def plan_preview(steps):
-    return [{"title": s.title, "host": s.host, "cmd": render(s.cmd, {}),
-             "skip_if": s.skip_if} for s in steps]
+    known = captures(steps)
+    return [{"title": s.title, "host": s.host, "cmd": render(s.cmd, {}, known=known),
+             "skip_if": render(s.skip_if, {}, known=known)} for s in steps]
 
 
 # ---------------------------------------------------------------- execution
@@ -521,8 +543,8 @@ _lock = threading.Lock()
 
 
 def start_build(db_path, client_id, kind="build"):
-    """Kick off a build (or a repair) in a background thread. Returns its id, or None if one is
-    already running for this client. kind: build | repair"""
+    """Kick off a build, repair or rolling upgrade in a background thread. Returns its id, or None
+    if one is already running for this client. kind: build | repair | upgrade"""
     with _lock:
         if client_id in _running:
             return None
@@ -541,13 +563,54 @@ def is_running(client_id):
     return client_id in _running
 
 
-def plan_for(kind, hosts, cfg):
+def plan_for(kind, hosts, cfg, status=None):
+    if kind == "upgrade":
+        return updates.upgrade_plan(hosts, cfg, status)
     if kind == "repair":
         errors = validate(hosts, cfg)
         if errors:
             raise PlanError(errors)
         return selfheal.repair_plan(hosts, cfg)
     return build_plan(hosts, cfg)
+
+
+DONE_MSG = {
+    "build": "Done. Your swarm lives. Try not to kill it.",
+    "repair": "Repair done. Whatever was broken got a defibrillator.",
+    "upgrade": "Rolling upgrade done. Every host patched, nobody noticed. The best kind of maintenance.",
+}
+STOP_MSG = {
+    "build": "Build stopped here. Fix it and hit Build again; done steps get skipped.",
+    "repair": "Repair stopped here. Fix it and run it again; done steps get skipped.",
+    "upgrade": ("Upgrade stopped here. A drained host stays drained, which is safe: its work already runs "
+                "elsewhere. Fix the problem and run the upgrade again; finished hosts are skipped."),
+}
+REBOOT_TIMEOUT = 900      # seconds a host gets to come back after a reboot
+REBOOT_FIRST_WAIT = 20
+REBOOT_POLL = 10
+_sleep = time.sleep
+
+
+def _wait_for_reboot(client, host, secret, old_boot, log):
+    """Reconnect until the host answers with a different boot id. Returns a new session or None."""
+    t0 = time.time()
+    _sleep(REBOOT_FIRST_WAIT)
+    while time.time() - t0 < REBOOT_TIMEOUT:
+        try:
+            ns = ssh.open_for(client, host, secret, timeout=8)
+        except Exception:  # noqa: BLE001 - still booting
+            _sleep(REBOOT_POLL)
+            continue
+        try:
+            _, bid, _ = ns.run("cat /proc/sys/kernel/random/boot_id", timeout=20)
+        except Exception:  # noqa: BLE001
+            bid = ""
+        if bid.strip() and bid.strip() != old_boot:
+            log(f"   ... {host['name']} is back after {int(time.time() - t0)} s")
+            return ns
+        ns.close()
+        _sleep(REBOOT_POLL)
+    return None
 
 
 def _run(db_path, client_id, build_id, kind="build"):
@@ -567,7 +630,9 @@ def _run(db_path, client_id, build_id, kind="build"):
                              (client_id,)).fetchall()
         cfg = db.client_config(client)
         secret = crypto.decrypt(client["ssh_secret_enc"])
-        steps = plan_for(kind, hosts, cfg)
+        from . import monitor
+        steps = plan_for(kind, hosts, cfg, monitor.get(client_id))
+        known = captures(steps)
         host_rows = {h["id"]: h for h in hosts}
         values = {}
         log(f"Plan has {len(steps)} steps. Here we go. Hold onto your packets.")
@@ -583,24 +648,34 @@ def _run(db_path, client_id, build_id, kind="build"):
             sess = sessions[hid]
             prefix = f"[{i}/{len(steps)}] {s.host['name']}: {s.title}"
             if s.skip_if:
-                code, _, _ = sess.run(s.skip_if, timeout=60)
+                code, _, _ = sess.run(render(s.skip_if, values, mask=False, known=known), timeout=60)
                 if code == 0:
-                    log(f"{prefix} ... already done, skipped")
+                    log(f"{prefix} ... {s.skip_msg}")
                     continue
-            log(f"{prefix}\n   $ {render(s.cmd, values, secret_vars=s.secret_vars)}")
-            code, out, err = sess.run(render(s.cmd, values, mask=False), timeout=s.timeout)
+            log(f"{prefix}\n   $ {render(s.cmd, values, secret_vars=s.secret_vars, known=known)}")
+            code, out, err = sess.run(render(s.cmd, values, mask=False, known=known), timeout=s.timeout)
             if s.capture:
                 values[s.capture] = out.strip()
                 out = "(captured)" if s.capture.endswith("token") else out
             for line in (out.strip() + "\n" + err.strip()).strip().splitlines()[-15:]:
                 log(f"   | {line}")
             if code != 0:
-                log(f"   x exit {code}. Build stopped here. Fix it and hit Build again; done steps get skipped.")
+                log(f"   x exit {code}. {STOP_MSG.get(kind, STOP_MSG['build'])}")
                 break
+            if s.reboot_wait and "REBOOTING" in out:
+                m = re.search(r"BOOTID (\S+)", out)
+                sess.close()
+                del sessions[hid]
+                log(f"   ... waiting for {s.host['name']} to reboot and answer SSH again")
+                ns = _wait_for_reboot(client, host_rows[hid], secret, m.group(1) if m else "", log)
+                if ns is None:
+                    log(f"   x {s.host['name']} didn't come back within {REBOOT_TIMEOUT // 60} minutes. "
+                        + STOP_MSG.get(kind, STOP_MSG['build']))
+                    break
+                sessions[hid] = ns
         else:
             status = "ok"
-            log("Repair done. Whatever was broken got a defibrillator." if kind == "repair"
-                else "Done. Your swarm lives. Try not to kill it.")
+            log(DONE_MSG.get(kind, DONE_MSG["build"]))
     except PlanError as e:
         log("Plan is invalid: " + "; ".join(e.args[0]))
     except Exception as e:  # noqa: BLE001 - surface anything to the log
@@ -614,6 +689,11 @@ def _run(db_path, client_id, build_id, kind="build"):
         conn.close()
         with _lock:
             _running.discard(client_id)
+        if kind == "upgrade":
+            try:
+                updates.start_check(db_path, client_id, refresh=False)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def new_auth_pass():

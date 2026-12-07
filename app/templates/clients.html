@@ -35,6 +35,7 @@
       <span class="pill {{ r.summary.gluster }}">Gluster: {{ r.summary.gluster }}</span>
       <span class="pill {{ r.summary.hosts }}">Hosts: {{ r.summary.hosts }}</span>
       {% if r.summary.vips not in ('off', 'unknown') %}<span class="pill {{ r.summary.vips }}">VIPs: {{ r.summary.vips }}</span>{% endif %}
+      {% if r.updates %}<span class="pill {{ r.updates[0] }}">Updates: {{ r.updates[1] }}</span>{% endif %}
       {% if r.imported %}<span class="pill">imported</span>{% endif %}
     </div>
   </a>
