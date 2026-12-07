@@ -84,7 +84,23 @@
 </section>
 
 <section class="card">
-  <h2>5. Add-ons</h2>
+  <h2>5. Self-healing</h2>
+  {% set sh = cfg.self_heal %}
+  <label class="check"><input type="checkbox" name="sh_enabled" {{ 'checked' if sh.enabled }}> Install the self-heal watchdog on every node (systemd timer <code>swarm-selfheal</code>)</label>
+  <div class="row wrap">
+    <label>Check every (seconds) <input name="sh_interval" type="number" min="30" max="3600" value="{{ sh.interval }}"></label>
+  </div>
+  <label class="check"><input type="checkbox" name="sh_force" {{ 'checked' if sh.force_update }}> On managers, <code>docker service update --force</code> services stuck on a stale Gluster mount (workers just stop the stuck task so Swarm replaces it)</label>
+  <p class="muted small">Each run: starts docker / glusterd if they died, respawns dead bricks (<code>volume start force</code>),
+     remounts a dead Gluster mount by restarting its systemd mount unit (never a hand <code>mount</code>, which dies with whatever started it),
+     replaces containers that still hold the old mount, and nudges a heal when files are waiting. needrestart is told to leave
+     glusterd, docker and keepalived alone. Every fix is logged to <code>journalctl -t swarm-selfheal</code> and shows on the dashboard.
+     A dead node is Swarm's job: it reschedules replicated services onto the survivors on its own; when the node comes back, the watchdog
+     there fixes its mount and Gluster heals the bricks.</p>
+</section>
+
+<section class="card">
+  <h2>6. Add-ons</h2>
   {% for key, (title, blurb, _s) in catalog.items() %}
   <label class="check"><input type="checkbox" name="a_{{ key }}" {{ 'checked' if cfg.addons[key] }}> <b>{{ title }}</b> <span class="muted small">{{ blurb }}</span></label>
   {% endfor %}
@@ -121,7 +137,7 @@
   <h2>Previous builds</h2>
   <table><tbody>
   {% for b in builds %}
-    <tr><td><a href="{{ url_for('main.build_log', cid=c.id, bid=b.id) }}">#{{ b.id }}</a></td>
+    <tr><td><a href="{{ url_for('main.build_log', cid=c.id, bid=b.id) }}">{{ 'Repair' if b.kind == 'repair' }} #{{ b.id }}</a></td>
         <td>{{ b.started_at }} UTC</td><td><span class="pill {{ 'ok' if b.status == 'ok' else ('warn' if b.status == 'running' else 'down') }}">{{ b.status }}</span></td></tr>
   {% endfor %}
   </tbody></table>

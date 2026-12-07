@@ -34,7 +34,7 @@
     const tb = document.querySelector("#" + id + " tbody");
     tb.replaceChildren();
     if (!rows.length) {
-      const tr = el("tr"); const td = el("td", {colspan: 12, class: "muted"}, "No data (yet).");
+      const tr = el("tr"); const td = el("td", {colspan: 13, class: "muted"}, "No data (yet).");
       tr.appendChild(td); tb.appendChild(tr); return;
     }
     rows.forEach(cells => {
@@ -43,7 +43,7 @@
         const td = el("td");
         if (c && typeof c === "object" && c.trunc) {
           td.appendChild(el("span", {class: "trunc", title: c.t}, c.t));
-        } else if (c && typeof c === "object") { td.appendChild(el("span", {class: "pill " + c.cls}, c.t)); }
+        } else if (c && typeof c === "object") { td.appendChild(el("span", Object.assign({class: "pill " + c.cls}, c.title ? {title: c.title} : {}), c.t)); }
         else td.textContent = c === undefined || c === null ? "–" : c;
         tr.appendChild(td);
       });
@@ -224,8 +224,19 @@
           level(100 * i.brick_disk.used / i.brick_disk.total, 80, 92)) : "–",
         i.glusterd ? badge(i.glusterd, i.glusterd === "active" ? "ok" : "warn") : "–",
         i.keepalived ? badge(i.keepalived, i.keepalived === "active" ? "ok" : "warn") : "–",
+        selfheal(i, d.config),
         dur(i.uptime_s)];
     }));
+  }
+
+  function selfheal(i, cfg) {
+    if (i.selfheal === "active") {
+      const b = badge("on", "ok");
+      if (i.heal_last) b.title = "Last fix: " + i.heal_last;
+      return b;
+    }
+    if (!cfg.self_heal || cfg.imported) return "–";
+    return badge(i.selfheal ? "off" : "not installed", "warn");
   }
 
   function load() {

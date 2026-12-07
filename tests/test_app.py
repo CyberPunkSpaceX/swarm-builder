@@ -52,7 +52,8 @@ def test_client_flow(client):
         "vrfs": "", "g_enabled": "on", "g_install": "on", "g_volume": "gv0", "g_type": "replica",
         "g_replica": "3", "g_redundancy": "1", "g_brick_root": "/data/glusterfs",
         "g_mount_point": "/mnt/gluster", "g_force": "on", "k_enabled": "on", "k_vip": "10.0.0.5",
-        "k_interface": "eth0", "k_router_id": "51", "k_track": "npm_app", "a_npm": "on"})
+        "k_interface": "eth0", "k_router_id": "51", "k_track": "npm_app", "a_npm": "on",
+        "sh_enabled": "on", "sh_interval": "60", "sh_force": "on"})
     assert r.status_code == 302
     page = client.get(f"/clients/{cid}/build").data.decode()
     assert "Dry run" in page and "Join swarm as manager" in page and "Deploy Nginx Proxy Manager" in page
@@ -63,6 +64,30 @@ def test_client_flow(client):
     # the run button refuses without the typed confirmation
     r = client.post(f"/clients/{cid}/build/run", data={"confirm": "nope"})
     assert r.status_code == 302 and "/build" in r.headers["Location"]
+    assert "Install self-heal watchdog" in page and "systemd mount unit" in page
+    # repair page: dry run visible, run refuses without confirmation
+    page = client.get(f"/clients/{cid}/repair").data.decode()
+    assert "Run self-heal now" in page and "Run repair for real" in page
+    r = client.post(f"/clients/{cid}/repair/run", data={"confirm": "nope"})
+    assert r.status_code == 302 and r.headers["Location"].endswith("/repair")
+    # turning self-heal off sticks
+    client.post(f"/clients/{cid}/build", data={"g_enabled": "on", "g_volume": "gv0", "g_type": "replica",
+                                               "g_replica": "3", "g_brick_root": "/data/glusterfs",
+                                               "g_mount_point": "/mnt/gluster", "sh_interval": "60"})
+    assert "Install self-heal watchdog" not in client.get(f"/clients/{cid}/build").data.decode()
+
+
+def test_old_builds_table_gets_kind_column(tmp_path):
+    import sqlite3
+    from app import db
+    path = str(tmp_path / "old.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("CREATE TABLE builds (id INTEGER PRIMARY KEY, client_id INTEGER, status TEXT, log TEXT);"
+                       "INSERT INTO builds (client_id, status) VALUES (1, 'ok');")
+    conn.commit(); conn.close()
+    db.init_db(path)
+    row = sqlite3.connect(path).execute("SELECT kind FROM builds").fetchone()
+    assert row[0] == "build"
 
 
 def test_secret_is_encrypted_at_rest(app, client):

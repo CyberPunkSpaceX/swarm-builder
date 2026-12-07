@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% set tab = 'repair' %}
+{% block title %}Repair {{ c.name }} · Swarm Builder{% endblock %}
+{% block body %}
+{% include "_client_nav.html" %}
+{% if cfg.build_locked %}
+<section class="card dangerzone">
+  <h2>Repairs are locked</h2>
+  <p>This client was imported from a running swarm, so nothing here touches it until you unlock it under
+     <a href="{{ url_for('main.client_settings', cid=c.id) }}">Hosts &amp; SSH</a>.
+     If that cluster already runs its own watchdog, leave it locked: two medics fighting over one patient is how you get a second patient.</p>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>Repair now</h2>
+  <p>Installs (or refreshes) the self-heal watchdog on every node, then runs it once on each, brick hosts first.
+     Every check looks before it touches anything, so on a healthy cluster this is a very expensive way of saying "all good".</p>
+  <ul class="small">
+    <li>Starts <b>docker</b> and <b>glusterd</b> if they're down.</li>
+    <li>Respawns dead <b>Gluster bricks</b> (<code>gluster volume start &lt;vol&gt; force</code>, running bricks are left alone).</li>
+    <li>Remounts a dead <b>Gluster mount</b> by restarting its systemd mount unit.</li>
+    <li>Replaces <b>containers stuck on the old mount</b> (started before the mount came back): <code>docker service update --force</code> on managers, stop the task on workers.</li>
+    <li>Nudges a <b>heal</b> if files are waiting to sync.</li>
+  </ul>
+  <p class="muted small">A node that's powered off or unreachable can't be fixed over SSH. Swarm already moved its replicated services to the
+     other nodes; once it's back, this page (or its own watchdog) sorts out its mount and containers.</p>
+</section>
+
+<section class="card" id="plan">
+  <h2>Dry run</h2>
+  {% if errors %}
+    <ul class="errors">{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>
+  {% else %}
+    <p class="muted">{{ plan|length }} steps.</p>
+    <ol class="plan">
+    {% for s in plan %}
+      <li><div class="row between"><b>{{ s.title }}</b><span class="pill">{{ s.host.name }} · {{ s.host.ip }}</span></div>
+        <pre>{{ s.cmd }}</pre>
+        {% if s.skip_if %}<div class="muted small">skipped if: <code>{{ s.skip_if }}</code></div>{% endif %}
+      </li>
+    {% endfor %}
+    </ol>
+    <form method="post" action="{{ url_for('main.repair_run', cid=c.id) }}" class="row wrap runbox">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input name="confirm" placeholder="Type {{ c.name }} to confirm" required>
+      <button class="btn danger big" {{ 'disabled' if running }}>{{ 'Something is running…' if running else 'Run repair for real' }}</button>
+    </form>
+  {% endif %}
+</section>
+
+{% if runs %}
+<section class="card">
+  <h2>Previous repairs</h2>
+  <table><tbody>
+  {% for b in runs %}
+    <tr><td><a href="{{ url_for('main.build_log', cid=c.id, bid=b.id) }}">Repair #{{ b.id }}</a></td>
+        <td>{{ b.started_at }} UTC</td><td><span class="pill {{ 'ok' if b.status == 'ok' else ('warn' if b.status == 'running' else 'down') }}">{{ b.status }}</span></td></tr>
+  {% endfor %}
+  </tbody></table>
+</section>
+{% endif %}
+{% endblock %}

@@ -17,7 +17,9 @@ HOST_CMD = (
     "df -B1 --output=size,avail / | tail -1 | awk '{print \"DISK\",$1,$2}'; "
     "echo UP $(cut -d. -f1 /proc/uptime); "
     "echo SWARM $(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null || echo none); "
-    "for mp in __MPS__; do (mountpoint -q \"$mp\" && echo MOUNT \"$mp\" yes || echo MOUNT \"$mp\" no); done; "
+    # mountpoint alone says "yes" for some dead FUSE mounts; a stat with a timeout catches those.
+    "for mp in __MPS__; do (mountpoint -q \"$mp\" && timeout 5 stat -t \"$mp\" >/dev/null 2>&1"
+    " && echo MOUNT \"$mp\" yes || echo MOUNT \"$mp\" no); done; "
     # Gluster capacity: df on each FUSE mount (= whole volume) and on the brick disk. Plain df, no
     # root needed. timeout so a wedged FUSE mount can't hang the poll.
     "for mp in __MPS__; do mountpoint -q \"$mp\" && timeout 5 df -B1 --output=size,used,avail \"$mp\" 2>/dev/null"
@@ -25,6 +27,8 @@ HOST_CMD = (
     "(timeout 5 df -B1 --output=size,used,avail __BRICK__ 2>/dev/null | tail -1 | awk '{print \"BRICK\",$1,$2,$3}'); "
     "(systemctl is-active glusterd 2>/dev/null | sed 's/^/GLUSTERD /' || true); "
     "(systemctl is-active keepalived 2>/dev/null | sed 's/^/KEEPALIVED /' || true); "
+    "(systemctl is-active swarm-selfheal.timer 2>/dev/null | sed 's/^/SELFHEAL /' || true); "
+    "(tail -n 1 /var/lib/swarm-selfheal/actions.log 2>/dev/null | sed 's/^/HEALLAST /' || true); "
     "ip -4 -o addr show | awk '{print \"ADDR\",$4}'"
 )
 
@@ -65,6 +69,10 @@ def parse_host(out):
                 r["glusterd"] = v[0]
             elif k == "KEEPALIVED":
                 r["keepalived"] = v[0]
+            elif k == "SELFHEAL":
+                r["selfheal"] = v[0]
+            elif k == "HEALLAST":
+                r["heal_last"] = " ".join(v)[:200]
             elif k == "ADDR":
                 r["addrs"].append(v[0].split("/")[0])
         except (ValueError, IndexError, ZeroDivisionError):
