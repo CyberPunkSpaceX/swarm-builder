@@ -27,6 +27,7 @@ def create_app(test_config=None):
         DATA_DIR=data_dir,
         POLL_INTERVAL=int(os.environ.get("POLL_INTERVAL", "30")),
         START_POLLER=os.environ.get("START_POLLER", "1") == "1",
+        UPDATE_CHECK_HOURS=float(os.environ.get("UPDATE_CHECK_HOURS", "6")),
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0") == "1",
@@ -52,6 +53,8 @@ def create_app(test_config=None):
     if app.config["START_POLLER"]:
         from . import monitor
         monitor.start_poller(app.config["DATABASE"], app.config["POLL_INTERVAL"])
+        from . import updates
+        updates.start_checker(app.config["DATABASE"], app.config["UPDATE_CHECK_HOURS"])
     return app
 
 

@@ -137,7 +137,7 @@
   <h2>Previous builds</h2>
   <table><tbody>
   {% for b in builds %}
-    <tr><td><a href="{{ url_for('main.build_log', cid=c.id, bid=b.id) }}">{{ 'Repair' if b.kind == 'repair' }} #{{ b.id }}</a></td>
+    <tr><td><a href="{{ url_for('main.build_log', cid=c.id, bid=b.id) }}">{{ {'repair': 'Repair', 'upgrade': 'Upgrade'}.get(b.kind, '') }} #{{ b.id }}</a></td>
         <td>{{ b.started_at }} UTC</td><td><span class="pill {{ 'ok' if b.status == 'ok' else ('warn' if b.status == 'running' else 'down') }}">{{ b.status }}</span></td></tr>
   {% endfor %}
   </tbody></table>

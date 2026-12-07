@@ -1,10 +1,10 @@
 {% extends "base.html" %}
-{% set tab = 'repair' if b.kind == 'repair' else 'build' %}
+{% set tab = {'repair': 'repair', 'upgrade': 'updates'}.get(b.kind, 'build') %}
 {% block body %}
 {% include "_client_nav.html" %}
 <section class="card">
   <div class="row between">
-    <h2>{{ 'Repair' if b.kind == 'repair' else 'Build' }} #{{ b.id }}</h2>
+    <h2>{{ {'repair': 'Repair', 'upgrade': 'Rolling upgrade'}.get(b.kind, 'Build') }} #{{ b.id }}</h2>
     <span id="st" class="pill">{{ b.status }}</span>
   </div>
   <pre id="log" class="log">{{ b.log }}</pre>
