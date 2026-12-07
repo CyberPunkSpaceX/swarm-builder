@@ -19,7 +19,7 @@ Multi-client (MSP style): log in, pick a client, see its network map and live sw
 7. [GlusterFS shared storage](#6-glusterfs-shared-storage)
 8. [HA with a floating VIP and add-ons](#7-ha-with-a-floating-vip-and-add-ons)
 9. [Dry run, then the real thing](#8-dry-run-then-the-real-thing)
-10. [Monitoring](#9-monitoring)
+10. [Monitoring](#9-monitoring) · [Self-healing and Repair](#self-healing-and-repair)
 11. [Account, forgotten password](#10-account-and-forgotten-password)
 12. [Security notes](#security-notes) · [Run locally / develop](#run-locally--develop) · [Layout](#layout)
 
@@ -267,10 +267,50 @@ The client's **Dashboard** is the screenshot at the top of this page. It refresh
   engine version, service replicas (`1/1` green, partial amber, `0/x` red).
 - **GlusterFS**: volume state, every brick online/offline, peers, and **heal pending** (files still being
   copied back to a brick that was down; wait for 0 before you reboot the next node).
-- **Hosts**: reachability, load, CPU/RAM/disk use, Gluster mount, `glusterd` and `keepalived` state, uptime.
+- **Hosts**: reachability, load, CPU/RAM/disk use, Gluster mount (a mount that hangs or says
+  "Transport endpoint is not connected" counts as NOT mounted), `glusterd` and `keepalived` state,
+  **Self-heal** (hover it to see the last fix), uptime.
   An unreachable host shows the SSH error right in the row.
 
 The clients page rolls all of this up into one light per client, so you can spot the sad one fast.
+
+### Self-healing and Repair
+
+Monitoring tells you it's on fire. Self-healing grabs the extinguisher. Build options section
+**5. Self-healing** (on by default) installs a small systemd timer, `swarm-selfheal`, on every node.
+Every 60 seconds (you pick) it:
+
+| Problem | What it does |
+|---|---|
+| Docker engine stopped | `systemctl start docker` |
+| `glusterd` stopped (brick hosts) | `systemctl restart glusterd` |
+| A brick process died | `gluster volume start <vol> force` (only respawns missing bricks) |
+| Gluster mount dead or missing | restarts the mount's **systemd mount unit**, never a hand `mount` |
+| Containers still holding the old, dead mount (or that started before the mount at boot) | managers: `docker service update --force <service>`; workers: stop that task so Swarm replaces it; plain containers: `docker restart` |
+| Files waiting to heal | `gluster volume heal <vol>` (first brick host only) |
+
+It also tells `needrestart` to leave glusterd, docker, containerd and keepalived alone, and the build
+writes the Gluster mount into fstab with `x-systemd.after=glusterd.service` (never `requires`, so a
+glusterd restart doesn't unmount anything) and `nofail` (a broken volume can't hang the boot).
+
+Why the fuss about systemd: a FUSE mount started by plain `mount` lives inside whatever started it (an SSH
+session, a service). When that thing stops or gets restarted by `needrestart`, the mount dies with it, a
+minute later, with "Transport endpoint is not connected". Mounts owned by their own mount unit don't care.
+Re-running a build on an older cluster moves an existing hand-made mount over to its unit (containers on it
+get replaced by the watchdog right after).
+
+Every fix is logged: `journalctl -t swarm-selfheal` on the node, `/var/lib/swarm-selfheal/actions.log`,
+and the dashboard's Self-heal column.
+
+**A whole node down** is Swarm's job, and it already does it: replicated services move to the other nodes
+by themselves. With 3 managers the swarm survives one dead manager; with replica 3 Gluster the volume
+stays writable with one brick host gone. When the node comes back, its own watchdog fixes its mount and
+stale containers, and Gluster copies the missed files back (watch **heal pending** go to 0).
+
+The **Repair** tab does all of the above right now, on demand: it installs or refreshes the watchdog on every
+node, runs it once per node (brick hosts first), then shows `docker node ls` / `docker service ls` and the
+latest fixes. Same deal as a build: dry run first, type the client name to run it. Imported clients stay locked
+here too; if a cluster already has its own watchdog, keep it locked so two medics don't fight over one patient.
 
 ## 10. Account and forgotten password
 

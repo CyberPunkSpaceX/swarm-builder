@@ -415,6 +415,12 @@ def _form_to_config(f, old):
         k["router_id"] = int(f.get("k_router_id", 51))
     except ValueError:
         k["router_id"] = 51
+    sh = cfg["self_heal"]
+    sh.update(enabled=bool(f.get("sh_enabled")), force_update=bool(f.get("sh_force")))
+    try:
+        sh["interval"] = int(f.get("sh_interval", 60))
+    except ValueError:
+        sh["interval"] = 60
     cfg["addons"] = {a: bool(f.get(f"a_{a}")) for a in addons.CATALOG}
     # Things the build form doesn't edit but an import set: keep them.
     for key in ("imported", "build_locked"):
@@ -442,7 +448,7 @@ def build(cid):
         return redirect(url_for("main.build", cid=cid) + "#plan")
     errors = builder.validate(hosts, cfg)
     plan = [] if errors else builder.plan_preview(builder.build_plan(hosts, cfg))
-    builds = db.execute("SELECT id, started_at, finished_at, status FROM builds WHERE client_id=? "
+    builds = db.execute("SELECT id, started_at, finished_at, status, kind FROM builds WHERE client_id=? "
                         "ORDER BY id DESC LIMIT 10", (cid,)).fetchall()
     return render_template("build.html", c=c, hosts=hosts, cfg=cfg, errors=errors, plan=plan,
                            ha=builder.ha_report(hosts, cfg), builds=builds,
@@ -466,6 +472,40 @@ def build_run(cid):
     if bid is None:
         flash("A build is already running for this client. One fire at a time.", "error")
         return redirect(url_for("main.build", cid=cid))
+    return redirect(url_for("main.build_log", cid=cid, bid=bid))
+
+
+@bp.route("/clients/<int:cid>/repair")
+@login_required
+def repair(cid):
+    c = _client(cid)
+    hosts = _hosts(cid)
+    cfg = client_config(c)
+    errors = builder.validate(hosts, cfg)
+    plan = [] if errors else builder.plan_preview(builder.plan_for("repair", hosts, cfg))
+    runs = get_db().execute("SELECT id, started_at, finished_at, status, kind FROM builds WHERE client_id=? "
+                            "AND kind='repair' ORDER BY id DESC LIMIT 10", (cid,)).fetchall()
+    return render_template("repair.html", c=c, hosts=hosts, cfg=cfg, errors=errors, plan=plan,
+                           runs=runs, running=builder.is_running(cid))
+
+
+@bp.route("/clients/<int:cid>/repair/run", methods=["POST"])
+@login_required
+def repair_run(cid):
+    c = _client(cid)
+    if request.form.get("confirm") != c["name"]:
+        flash("Type the client name to confirm. This SSHes into real machines.", "error")
+        return redirect(url_for("main.repair", cid=cid))
+    if not c["ssh_secret_enc"]:
+        flash("Set an SSH key or password in client settings first.", "error")
+        return redirect(url_for("main.repair", cid=cid))
+    if builder.validate(_hosts(cid), client_config(c)):
+        flash("Fix the plan errors first.", "error")
+        return redirect(url_for("main.repair", cid=cid))
+    bid = builder.start_build(current_app.config["DATABASE"], cid, kind="repair")
+    if bid is None:
+        flash("A build or repair is already running for this client. One fire at a time.", "error")
+        return redirect(url_for("main.repair", cid=cid))
     return redirect(url_for("main.build_log", cid=cid, bid=bid))
 
 
@@ -506,6 +546,7 @@ def _status_payload(cid):
                    "volumes": monitor.volumes_to_watch(cfg) if cfg["gluster"]["enabled"] else [],
                    "mounts": _mount_volumes(cfg) if cfg["gluster"]["enabled"] else [],
                    "imported": cfg.get("imported"),
+                   "self_heal": builder.selfheal.enabled(cfg),
                    "gluster": cfg["gluster"]["enabled"], "volume": cfg["gluster"]["volume"],
                    "macvlans": cfg.get("macvlans", []), "vrfs": cfg.get("vrfs", []),
                    "networks": cfg.get("networks", [])},

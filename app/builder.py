@@ -12,7 +12,7 @@ import shlex
 import threading
 from dataclasses import dataclass, field
 
-from . import crypto, db, ssh
+from . import crypto, db, selfheal, ssh
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]+$")
@@ -51,6 +51,13 @@ def default_config():
         "macvlans": [],   # [{"name","parent","subnet","gateway","ip_range"}]
         # Linux VRFs, persisted with a systemd oneshot unit per VRF
         "vrfs": [],       # [{"name","table","interfaces":[...]}]
+        # Per-node watchdog timer: restarts docker/glusterd, dead bricks and dead Gluster mounts
+        # (via their systemd mount unit), and replaces containers stuck on a stale mount.
+        "self_heal": {
+            "enabled": True,
+            "interval": 60,          # seconds between runs
+            "force_update": True,    # managers: docker service update --force stale services
+        },
         "addons": {
             "npm": False,
             "portainer": False,
@@ -174,6 +181,13 @@ def validate(hosts, cfg):
             if k["enabled"] and i == k["interface"]:
                 errors.append(f"VRF {nm}: {i} carries the VRRP VIP; moving it into a VRF breaks HA and probably SSH.")
 
+    sh = cfg.get("self_heal", {})
+    try:
+        if not 30 <= int(sh.get("interval", 60)) <= 3600:
+            raise ValueError
+    except (TypeError, ValueError):
+        errors.append("Self-heal interval must be 30-3600 seconds.")
+
     a = cfg.get("addons", {})
     if (a.get("npm") or a.get("portainer")) and not cfg["gluster"]["enabled"]:
         errors.append("NPM and Portainer keep data on the Gluster mount; enable Gluster or turn them off.")
@@ -230,6 +244,11 @@ def ha_report(hosts, cfg):
         out.append(("warn", "VIP isn't tracking a service: it stays on a node even if the proxy there is dead."))
     else:
         out.append(("ok", f"VRRP VIP {k['vip']} follows {k['track_container']}."))
+    if selfheal.enabled(cfg):
+        out.append(("ok", "Self-heal watchdog on every node: dead glusterd, bricks and mounts get fixed, "
+                          "and containers stuck on a stale mount get replaced."))
+    elif g["enabled"]:
+        out.append(("warn", "Self-heal is off: a dead Gluster mount stays dead until someone notices."))
     if cfg.get("addons", {}).get("uptime_kuma"):
         out.append(("warn", "Uptime Kuma uses SQLite on a local volume, so it's pinned to the leader (not HA)."))
     return out
@@ -343,17 +362,13 @@ def build_plan(hosts, cfg):
         for h in hosts:
             src = "localhost" if h["gluster"] else first["ip"]
             backups = [ip for ip in brick_ips if ip != h["ip"] and ip != src][:2]
-            opts = "defaults,_netdev"
-            if backups:
-                opts += ",backup-volfile-servers=" + ":".join(backups)
             if not h["gluster"]:
                 steps.append(Step("Install glusterfs-client", _h(h),
                                   "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q glusterfs-client",
                                   skip_if="command -v mount.glusterfs >/dev/null"))
-            fstab = f"{src}:/{vol} {mp} glusterfs {opts} 0 0"
-            steps.append(Step(f"Mount {vol} at {mp}", _h(h),
-                              f"mkdir -p {q(mp)} && (grep -q ' {mp} glusterfs ' /etc/fstab || echo {q(fstab)} >> /etc/fstab) "
-                              f"&& (mountpoint -q {q(mp)} || mount {q(mp)})"))
+            cmd, skip = selfheal.mount_step_args(h, cfg, src, backups)
+            steps.append(Step(f"Mount {vol} at {mp} (systemd mount unit)", _h(h), cmd, skip_if=skip,
+                              timeout=180))
 
     # 6. Keepalived VIP on managers
     k = cfg["keepalived"]
@@ -398,6 +413,14 @@ def build_plan(hosts, cfg):
         for h in bricks:
             steps.append(Step(f"Label {h['name']} gluster=true", L,
                               f"docker node update --label-add gluster=true {{node_{h['id']}}}"))
+
+    # 7b. Self-heal watchdog on every node (after mounts, so it never races the first mount)
+    if selfheal.enabled(cfg):
+        first_brick = next((h for h in hosts if h["gluster"]), None) if g["enabled"] else None
+        for h in hosts:
+            kick = first_brick is not None and h["id"] == first_brick["id"]
+            cmd, skip = selfheal.install_step_args(h, cfg, kick)
+            steps.append(Step("Install self-heal watchdog", _h(h), cmd, skip_if=skip))
 
     # 8. Add-on stacks
     steps += _addon_steps(cfg, L)
@@ -497,18 +520,19 @@ _running = set()
 _lock = threading.Lock()
 
 
-def start_build(db_path, client_id):
-    """Kick off a build in a background thread. Returns build id, or None if one is running."""
+def start_build(db_path, client_id, kind="build"):
+    """Kick off a build (or a repair) in a background thread. Returns its id, or None if one is
+    already running for this client. kind: build | repair"""
     with _lock:
         if client_id in _running:
             return None
         _running.add(client_id)
     conn = db.connect(db_path)
-    cur = conn.execute("INSERT INTO builds (client_id) VALUES (?)", (client_id,))
+    cur = conn.execute("INSERT INTO builds (client_id, kind) VALUES (?, ?)", (client_id, kind))
     build_id = cur.lastrowid
     conn.commit()
     conn.close()
-    t = threading.Thread(target=_run, args=(db_path, client_id, build_id), daemon=True)
+    t = threading.Thread(target=_run, args=(db_path, client_id, build_id, kind), daemon=True)
     t.start()
     return build_id
 
@@ -517,7 +541,16 @@ def is_running(client_id):
     return client_id in _running
 
 
-def _run(db_path, client_id, build_id):
+def plan_for(kind, hosts, cfg):
+    if kind == "repair":
+        errors = validate(hosts, cfg)
+        if errors:
+            raise PlanError(errors)
+        return selfheal.repair_plan(hosts, cfg)
+    return build_plan(hosts, cfg)
+
+
+def _run(db_path, client_id, build_id, kind="build"):
     conn = db.connect(db_path)
     log_lines = []
 
@@ -534,7 +567,7 @@ def _run(db_path, client_id, build_id):
                              (client_id,)).fetchall()
         cfg = db.client_config(client)
         secret = crypto.decrypt(client["ssh_secret_enc"])
-        steps = build_plan(hosts, cfg)
+        steps = plan_for(kind, hosts, cfg)
         host_rows = {h["id"]: h for h in hosts}
         values = {}
         log(f"Plan has {len(steps)} steps. Here we go. Hold onto your packets.")
@@ -566,7 +599,8 @@ def _run(db_path, client_id, build_id):
                 break
         else:
             status = "ok"
-            log("Done. Your swarm lives. Try not to kill it.")
+            log("Repair done. Whatever was broken got a defibrillator." if kind == "repair"
+                else "Done. Your swarm lives. Try not to kill it.")
     except PlanError as e:
         log("Plan is invalid: " + "; ".join(e.args[0]))
     except Exception as e:  # noqa: BLE001 - surface anything to the log

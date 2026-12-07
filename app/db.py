@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS builds (
     started_at TEXT DEFAULT CURRENT_TIMESTAMP,
     finished_at TEXT,
     status TEXT DEFAULT 'running',          -- running | ok | failed
+    kind TEXT NOT NULL DEFAULT 'build',     -- build | repair
     log TEXT DEFAULT ''
 );
 """
@@ -74,6 +75,9 @@ def init_db(path):
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
     if "must_change_pw" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN must_change_pw INTEGER NOT NULL DEFAULT 0")
+    bcols = {r["name"] for r in conn.execute("PRAGMA table_info(builds)")}
+    if "kind" not in bcols:
+        conn.execute("ALTER TABLE builds ADD COLUMN kind TEXT NOT NULL DEFAULT 'build'")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.commit()
     conn.close()
