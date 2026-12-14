@@ -1,0 +1,179 @@
+{% extends "base.html" %}
+{% set tab = 'updates' %}
+{% block title %}Updates {{ c.name }} · Swarm Builder{% endblock %}
+{% block head %}{% if checking %}<meta http-equiv="refresh" content="6">{% endif %}{% endblock %}
+{% block body %}
+{% include "_client_nav.html" %}
+{% set lvl = {'ok': 'ok', 'info': 'warn', 'warn': 'warn', 'urgent': 'down', 'unknown': 'unknown'} %}
+{% set word = {'ok': 'up to date', 'info': 'updates', 'warn': 'needs attention', 'urgent': 'security', 'unknown': 'unknown'} %}
+
+<section class="card">
+  <div class="row between wrap">
+    <div>
+      <h2>Update check</h2>
+      {% if checking %}
+        <p class="muted">Checking every host right now (refreshing package lists can take a minute). This page refreshes itself.</p>
+      {% elif check %}
+        <p class="muted">Last checked {{ ((now - check.ts) / 60)|round|int }} min ago. Re-checks run by themselves every few hours.
+           Read-only: refreshes package lists and looks, never installs anything.</p>
+      {% else %}
+        <p class="muted">Never checked. Press the button: it only looks (and refreshes package lists), it never installs.</p>
+      {% endif %}
+    </div>
+    <form method="post" action="{{ url_for('main.updates_check', cid=c.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn primary" {{ 'disabled' if checking }}>{{ 'Checking…' if checking else 'Check for updates now' }}</button>
+    </form>
+  </div>
+
+  {% if check %}
+  <table class="updates">
+    <thead><tr><th>Host</th><th>Verdict</th><th>OS / kernel</th><th>Docker</th><th>GlusterFS</th><th>Updates</th><th>Reboot</th></tr></thead>
+    <tbody>
+    {% for h in hosts %}
+      {% set r = check.hosts.get(h.id) %}
+      {% set a = advice[h.id] %}
+      <tr>
+        <td><b>{{ h.name }}</b><div class="muted small">{{ h.ip }} · {{ h.role }}</div></td>
+        <td><span class="pill {{ lvl[a.level] }}">{{ word[a.level] }}</span></td>
+        {% if r and not r.error %}
+          <td class="small">{{ r.os }}<div class="muted">{{ r.kernel }}</div></td>
+          <td class="small">{{ r.docker or '—' }}
+            {% for u in r.updates if u.name in ('docker-ce', 'docker.io', 'moby-engine') %}<div class="warnt">→ {{ u.to.split(':')[-1].split('-')[0].split('~')[0] }}</div>{% endfor %}</td>
+          <td class="small">{{ r.gluster or '—' }}
+            {% for u in r.updates if u.name in ('glusterfs-server', 'glusterfs-client') %}<div class="warnt">→ {{ u.to.split(':')[-1].split('-')[0].split('~')[0] }}</div>{% endfor %}</td>
+          <td class="small">{% if r.security %}<span class="pill down">{{ r.security }} security</span>{% endif %}
+            {{ r.updates|length }} total</td>
+          <td class="small">{% if r.reboot %}<span class="pill warn">reboot pending</span>{% else %}<span class="muted">no</span>{% endif %}</td>
+        {% else %}
+          <td colspan="5" class="small muted">{{ r.error if r else 'not checked yet' }}</td>
+        {% endif %}
+      </tr>
+      <tr class="advice"><td></td><td colspan="6">
+        <ul class="small">{% for m in a.messages %}<li>{{ m }}</li>{% endfor %}</ul>
+        {% if r and r.updates %}
+        <details><summary class="small">Show the {{ r.updates|length }} package{{ '' if r.updates|length == 1 else 's' }}</summary>
+          <table class="small pkgs"><tbody>
+          {% for u in r.updates %}<tr><td>{{ u.name }}</td><td class="muted">{{ u.from }}</td><td>→ {{ u.to }}</td><td>{% if u.security %}<span class="pill down">security</span>{% endif %}</td></tr>{% endfor %}
+          </tbody></table>
+        </details>
+        {% endif %}
+      </td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+
+{% if notes %}
+<section class="card">
+  <h2>What this means for the cluster</h2>
+  <ul class="ha-list">
+  {% for level, text in notes %}<li class="{{ 'warn' if level == 'warn' else '' }}"><span class="dot {{ 'warn' if level == 'warn' else 'ok' }}"></span><span>{{ text }}</span></li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="card" id="upgrade">
+  <h2>Rolling upgrade</h2>
+  {% if work %}
+    <p><b>Recommendation:</b> run a rolling upgrade{% if work|length < hosts|length %} (hosts with nothing to do get skipped automatically){% endif %}.</p>
+  {% elif check %}
+    <p><b>Recommendation:</b> nothing to do. Go outside. Touch grass. The cluster will wait.</p>
+  {% endif %}
+  <p class="small">One host at a time, so the cluster never notices:</p>
+  <ol class="small">
+    <li><b>Preflight</b>: refuses to start unless every other node is Ready and Active, losing this host keeps Raft quorum (3+ managers),
+        every Gluster peer is connected, every brick is online, nothing is waiting to heal and nothing is in split-brain.</li>
+    <li><b>Drain</b> the host and wait until all its services run on other nodes.</li>
+    <li><b>Hand its VIPs</b> to another node (stop keepalived there, check the VIP answers elsewhere).</li>
+    <li><b>Upgrade</b> packages with needrestart in list-only mode, so it can't restart something that owns a Gluster mount. The self-heal watchdog takes a nap meanwhile.</li>
+    <li><b>Reboot</b> if a new kernel, a Gluster upgrade or the OS asks for it{{ ', or every time (your setting)' if opts.reboot == 'always' }}.</li>
+    <li><b>Bring it back</b>: docker, glusterd, Gluster mounts (via their systemd units, never a hand mount), node Ready, every brick online, heals back to zero.</li>
+    <li><b>Activate</b> it, restore keepalived and the watchdog, then the next host. VIP holders go last.</li>
+  </ol>
+  <p class="muted small">If any check fails it stops with that host still drained. That's the safe place to stop: its work already runs elsewhere.
+     Fix the problem and press the button again; finished hosts are skipped. Single-replica services restart once on another node
+     (a few seconds), and Swarm doesn't move tasks back by itself afterwards, which is normal.</p>
+
+  {% if cfg.build_locked %}
+    {% if opts.unlocked %}
+      <form method="post" action="{{ url_for('main.updates_unlock', cid=c.id) }}" class="row wrap">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <span class="pill warn">Imported cluster: upgrades unlocked, builds and repairs still locked</span>
+        <button class="btn small" name="action" value="lock">Lock upgrades again</button>
+      </form>
+    {% else %}
+      <div class="dangerzone card">
+        <p><b>Upgrades are locked</b> because this client was imported from a running swarm. Checking is fine; upgrading needs an unlock.
+           Unlocking here only allows rolling upgrades. Builds and repairs stay locked.</p>
+        <form method="post" action="{{ url_for('main.updates_unlock', cid=c.id) }}" class="row wrap">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input name="confirm" placeholder="Type {{ c.name }} to unlock upgrades" required>
+          <button class="btn danger" name="action" value="unlock">Unlock upgrades</button>
+        </form>
+      </div>
+    {% endif %}
+  {% endif %}
+
+  <form method="post" action="{{ url_for('main.updates_options', cid=c.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <h3>Hosts</h3>
+    <div class="row wrap">
+    {% for h in hosts %}
+      <label class="check"><input type="checkbox" name="host" value="{{ h.id }}" {{ 'checked' if not opts.only_hosts or h.id in opts.only_hosts }}> {{ h.name }}</label>
+    {% endfor %}
+    </div>
+    <div class="row wrap">
+      <label>Reboot
+        <select name="reboot">
+          <option value="needed" {{ 'selected' if opts.reboot != 'always' }}>Only when needed (kernel, Gluster, OS asks)</option>
+          <option value="always" {{ 'selected' if opts.reboot == 'always' }}>Always, after installing updates</option>
+        </select></label>
+      <label>Wait for services to move (s) <input name="converge_timeout" type="number" min="60" max="3600" value="{{ opts.converge_timeout }}"></label>
+      <label>Wait for Gluster heals (s) <input name="heal_timeout" type="number" min="300" max="21600" value="{{ opts.heal_timeout }}"></label>
+    </div>
+    <button class="btn">Save options and refresh the dry run</button>
+  </form>
+
+  {% if blockers %}
+    <h3>Right now the preflight would refuse</h3>
+    <ul class="errors small">{% for b in blockers %}<li>{{ b }}</li>{% endfor %}</ul>
+    <p class="muted small">From the last health poll. The upgrade checks again live before every host.</p>
+  {% endif %}
+</section>
+
+<section class="card" id="plan">
+  <h2>Dry run</h2>
+  {% if errors %}
+    <ul class="errors">{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>
+  {% else %}
+    <p class="muted">Order: {{ order|join(' → ') }}. {{ plan|length }} steps. Placeholders like <code>&lt;node_1&gt;</code> get filled in while it runs.</p>
+    <ol class="plan">
+    {% for s in plan %}
+      <li><details><summary><b>{{ s.title }}</b> <span class="pill">{{ s.host.name }} · {{ s.host.ip }}</span></summary>
+        <pre>{{ s.cmd }}</pre>
+        {% if s.skip_if %}<div class="muted small">skipped if: <code>{{ s.skip_if }}</code></div>{% endif %}
+      </details></li>
+    {% endfor %}
+    </ol>
+    <form method="post" action="{{ url_for('main.updates_run', cid=c.id) }}" class="row wrap runbox">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input name="confirm" placeholder="Type {{ c.name }} to confirm" required>
+      <button class="btn danger big" {{ 'disabled' if running }}>{{ 'Something is running…' if running else 'Run rolling upgrade' }}</button>
+    </form>
+  {% endif %}
+</section>
+
+{% if runs %}
+<section class="card">
+  <h2>Previous upgrades</h2>
+  <table><tbody>
+  {% for b in runs %}
+    <tr><td><a href="{{ url_for('main.build_log', cid=c.id, bid=b.id) }}">Upgrade #{{ b.id }}</a></td>
+        <td>{{ b.started_at }} UTC</td><td><span class="pill {{ 'ok' if b.status == 'ok' else ('warn' if b.status == 'running' else 'down') }}">{{ b.status }}</span></td></tr>
+  {% endfor %}
+  </tbody></table>
+</section>
+{% endif %}
+{% endblock %}

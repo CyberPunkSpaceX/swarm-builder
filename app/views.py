@@ -7,7 +7,7 @@ from flask import (Blueprint, abort, current_app, flash, jsonify, redirect, rend
                    request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import addons, builder, crypto, importer, monitor
+from . import addons, builder, crypto, importer, monitor, updates
 from .db import client_config, get_db
 
 bp = Blueprint("main", __name__)
@@ -178,6 +178,7 @@ def clients():
         hosts = _hosts(c["id"])
         cfg = client_config(c)
         rows.append({"c": c, "hosts": len(hosts), "imported": bool(cfg.get("imported")),
+                     "updates": updates.summary(updates.load(db, c["id"])),
                      "summary": monitor.summarize(monitor.get(c["id"]), hosts, cfg)})
     return render_template("clients.html", rows=rows)
 
@@ -423,7 +424,7 @@ def _form_to_config(f, old):
         sh["interval"] = 60
     cfg["addons"] = {a: bool(f.get(f"a_{a}")) for a in addons.CATALOG}
     # Things the build form doesn't edit but an import set: keep them.
-    for key in ("imported", "build_locked"):
+    for key in ("imported", "build_locked", "updates"):
         if key in old:
             cfg[key] = old[key]
     for sect, keys in (("gluster", ("monitor_volumes", "mounts")), ("keepalived", ("vips",))):
@@ -506,6 +507,122 @@ def repair_run(cid):
     if bid is None:
         flash("A build or repair is already running for this client. One fire at a time.", "error")
         return redirect(url_for("main.repair", cid=cid))
+    return redirect(url_for("main.build_log", cid=cid, bid=bid))
+
+
+# ------------------------------------------------------------------ updates + rolling upgrade
+
+def _save_cfg(cid, cfg):
+    db = get_db()
+    db.execute("UPDATE clients SET config_json=? WHERE id=?", (json.dumps(cfg), cid))
+    db.commit()
+
+
+@bp.route("/clients/<int:cid>/updates")
+@login_required
+def updates_page(cid):
+    c = _client(cid)
+    hosts = _hosts(cid)
+    cfg = client_config(c)
+    check = updates.load(get_db(), cid)
+    status = monitor.get(cid)
+    advice = {h["id"]: updates.advise_host((check or {}).get("hosts", {}).get(h["id"])) for h in hosts}
+    notes, blockers = updates.advise_cluster(check or {}, hosts, cfg, status)
+    errors = updates.upgrade_errors(hosts, cfg)
+    plan, order = [], []
+    if not errors:
+        try:
+            steps = builder.plan_for("upgrade", hosts, cfg, status)
+            plan = builder.plan_preview(steps)
+            only = set(updates.options(cfg)["only_hosts"] or [])
+            order = [h["name"] for h in updates.order_hosts(hosts, status, only)]
+        except builder.PlanError as e:
+            errors = e.args[0]
+    runs = get_db().execute("SELECT id, started_at, finished_at, status, kind FROM builds WHERE client_id=? "
+                            "AND kind='upgrade' ORDER BY id DESC LIMIT 10", (cid,)).fetchall()
+    work = [h for h in hosts if advice[h["id"]]["level"] in ("info", "warn", "urgent")]
+    return render_template("updates.html", c=c, hosts=hosts, cfg=cfg, check=check, advice=advice,
+                           notes=notes, blockers=[b for b in blockers if b not in errors],
+                           errors=errors, plan=plan, order=order, runs=runs, work=work,
+                           opts=updates.options(cfg), checking=updates.is_checking(cid),
+                           running=builder.is_running(cid), now=time.time())
+
+
+@bp.route("/clients/<int:cid>/updates/check", methods=["POST"])
+@login_required
+def updates_check(cid):
+    c = _client(cid)
+    if not c["ssh_secret_enc"]:
+        flash("Set an SSH key or password in client settings first.", "error")
+    elif updates.start_check(current_app.config["DATABASE"], cid):
+        flash("Checking every host. apt is slow; this page refreshes itself.", "ok")
+    else:
+        flash("A check is already running. Patience is also a security control.", "error")
+    return redirect(url_for("main.updates_page", cid=cid))
+
+
+@bp.route("/clients/<int:cid>/updates/options", methods=["POST"])
+@login_required
+def updates_options(cid):
+    c = _client(cid)
+    cfg = client_config(c)
+    f = request.form
+    opts = updates.options(cfg)
+    opts["reboot"] = "always" if f.get("reboot") == "always" else "needed"
+    for key, lo, hi in (("converge_timeout", 60, 3600), ("heal_timeout", 300, 6 * 3600)):
+        try:
+            opts[key] = min(hi, max(lo, int(f.get(key, opts[key]))))
+        except ValueError:
+            pass
+    ids = {h["id"] for h in _hosts(cid)}
+    picked = [int(x) for x in f.getlist("host") if x.isdigit() and int(x) in ids]
+    opts["only_hosts"] = [] if len(picked) == len(ids) else picked
+    if not picked:
+        flash("Pick at least one host. Upgrading nothing is very safe but not very useful.", "error")
+        return redirect(url_for("main.updates_page", cid=cid) + "#upgrade")
+    cfg["updates"] = opts
+    _save_cfg(cid, cfg)
+    flash("Upgrade options saved. The dry run below shows exactly what will happen.", "ok")
+    return redirect(url_for("main.updates_page", cid=cid) + "#plan")
+
+
+@bp.route("/clients/<int:cid>/updates/unlock", methods=["POST"])
+@login_required
+def updates_unlock(cid):
+    c = _client(cid)
+    cfg = client_config(c)
+    opts = updates.options(cfg)
+    if request.form.get("action") == "lock":
+        opts["unlocked"] = False
+        flash("Upgrades locked again.", "ok")
+    elif request.form.get("confirm") != c["name"]:
+        flash("Type the client name exactly to unlock upgrades.", "error")
+        return redirect(url_for("main.updates_page", cid=cid) + "#upgrade")
+    else:
+        opts["unlocked"] = True
+        flash("Upgrades unlocked for this client. Builds and repairs stay locked.", "ok")
+    cfg["updates"] = opts
+    _save_cfg(cid, cfg)
+    return redirect(url_for("main.updates_page", cid=cid) + "#upgrade")
+
+
+@bp.route("/clients/<int:cid>/updates/run", methods=["POST"])
+@login_required
+def updates_run(cid):
+    c = _client(cid)
+    if request.form.get("confirm") != c["name"]:
+        flash("Type the client name to confirm. This reboots real machines.", "error")
+        return redirect(url_for("main.updates_page", cid=cid) + "#plan")
+    if not c["ssh_secret_enc"]:
+        flash("Set an SSH key or password in client settings first.", "error")
+        return redirect(url_for("main.updates_page", cid=cid))
+    if updates.upgrade_errors(_hosts(cid), client_config(c)):
+        flash("Fix the plan errors first.", "error")
+        return redirect(url_for("main.updates_page", cid=cid) + "#plan")
+    bid = builder.start_build(current_app.config["DATABASE"], cid, kind="upgrade")
+    if bid is None:
+        flash("A build, repair or upgrade is already running for this client. One fire at a time.", "error")
+        return redirect(url_for("main.updates_page", cid=cid))
     return redirect(url_for("main.build_log", cid=cid, bid=bid))
 
 

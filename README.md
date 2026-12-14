@@ -19,7 +19,7 @@ Multi-client (MSP style): log in, pick a client, see its network map and live sw
 7. [GlusterFS shared storage](#6-glusterfs-shared-storage)
 8. [HA with a floating VIP and add-ons](#7-ha-with-a-floating-vip-and-add-ons)
 9. [Dry run, then the real thing](#8-dry-run-then-the-real-thing)
-10. [Monitoring](#9-monitoring) · [Self-healing and Repair](#self-healing-and-repair)
+10. [Monitoring](#9-monitoring) · [Self-healing and Repair](#self-healing-and-repair) · [Updates and rolling upgrades](#updates-and-rolling-upgrades)
 11. [Account, forgotten password](#10-account-and-forgotten-password)
 12. [Security notes](#security-notes) · [Run locally / develop](#run-locally--develop) · [Layout](#layout)
 
@@ -312,6 +312,56 @@ node, runs it once per node (brick hosts first), then shows `docker node ls` / `
 latest fixes. Same deal as a build: dry run first, type the client name to run it. Imported clients stay locked
 here too; if a cluster already has its own watchdog, keep it locked so two medics don't fight over one patient.
 
+### Updates and rolling upgrades
+
+Unpatched clusters don't die of old age, they die of a CVE with a logo. The **Updates** tab has two parts.
+
+**1. The checker** (read-only, works on imported clients too). Press **Check for updates now**, or wait: it
+re-checks every client by itself every 6 hours. Per host it shows:
+
+- OS and kernel, and how many package updates are waiting, with the **security** ones counted separately
+  (click to see every package, old version → new version).
+- **Docker engine** and **GlusterFS** versions, and what they'd move to.
+- **Reboot pending**: a newer kernel installed than the one running, `/var/run/reboot-required`, or
+  needrestart saying so. Services still running old libraries are listed too.
+- A plain-words verdict per host (up to date / updates / needs attention / security) and, for the whole cluster,
+  version drift between hosts, services that **blip** (single replica: restarts once on another node, a few
+  seconds) and services that **go dark** (pinned to one host by hostname or a node label: down while that
+  host upgrades). The Clients page gets an **Updates** pill too.
+
+It runs `apt-get update` (or `dnf makecache`) to refresh package lists when it has root or sudo, then only
+simulates (`apt-get -s`). Nothing gets installed.
+
+![Updates tab](docs/img/14-updates.png)
+
+**2. The rolling upgrade button.** One host at a time, hosts holding a Keepalived VIP last, so the cluster never
+goes down:
+
+| Step | What happens | Refuses or stops when |
+|---|---|---|
+| Check | refresh package lists, count updates, reboot needed? Hosts with nothing to do are skipped entirely | |
+| Swarm preflight | from another manager | any other node not Ready or not Active, a manager unreachable, fewer than 3 managers, quorum would break |
+| Gluster preflight | from another brick host | a peer disconnected, a brick offline, anything waiting to heal, split-brain, replica 2 without arbiter, plain distributed volume |
+| Drain | `docker node update --availability drain`, waits until every service runs elsewhere | a service doesn't settle in 10 min (you pick). Services that can only run on this host are named and skipped |
+| VIPs | stops keepalived on the host, checks every VIP left and answers from another node | a VIP doesn't answer elsewhere: keepalived starts again |
+| Upgrade | `apt-get upgrade --with-new-pkgs` (keeps old config files, respects `apt-mark hold`) or `dnf upgrade`. **needrestart in list-only mode** and the self-heal timer paused | the package manager fails |
+| Reboot | only when needed: new kernel, reboot-required, or Gluster packages changed (old brick processes keep running until a restart). Or always, if you pick that. Waits for the host to come back with a new boot id | it isn't back in 15 min |
+| Back | docker, glusterd, Gluster mounts (restarted via their **systemd unit**, never a hand mount), node Ready | something won't start |
+| Heal | every brick online again, heals back to zero | split-brain, or heals not done in 1 h (you pick) |
+| Activate | `--availability active`, keepalived and the self-heal timer back, then the next host | |
+
+When anything fails, it stops with that host **still drained**. That's deliberate: a drained host runs nothing, so
+its work is already safe on the others. Fix the problem and press the button again; the host carries on where it
+stopped and finished hosts are skipped. Swarm doesn't move tasks back to an upgraded host by itself; that's normal.
+
+After a Gluster major version upgrade, the last step prints the cluster op-version. Raising it is one-way, so
+it's left to you: `gluster volume set all cluster.op-version <max>`.
+
+Options: which hosts, reboot only-when-needed or always, how long to wait for services to move and for heals.
+Same deal as builds: dry run first (every command, per host), type the client name to run it. **Imported clients**
+are locked; the Updates tab has its own unlock that allows upgrades only, builds and repairs stay locked. The SSH
+user needs root or passwordless sudo for the upgrade.
+
 ## 10. Account and forgotten password
 
 Click your username (top right) to change your password later. You need the current one.
@@ -359,7 +409,8 @@ Environment variables:
 | `ADMIN_PASSWORD_FILE` / `ADMIN_PASSWORD` | unset → `admin` + forced change | Only used when the database has no users yet. |
 | `ADMIN_USER` | `admin` | Username of the first account. |
 | `POLL_INTERVAL` | `30` | Seconds between status polls. |
-| `START_POLLER` | `1` | `0` turns the background poller off. |
+| `START_POLLER` | `1` | `0` turns the background poller (and the update checker) off. |
+| `UPDATE_CHECK_HOURS` | `6` | Hours between automatic update checks per client. `0` = only when you press the button. |
 | `COOKIE_SECURE` | `0` | `1` = cookies only over HTTPS. |
 
 ## Layout
@@ -368,6 +419,8 @@ Environment variables:
 | --- | --- |
 | `app/builder.py` | plan generation, validation, HA report, build runner |
 | `app/monitor.py` | SSH poller + parsers for docker / gluster XML / host stats |
+| `app/updates.py` | update checker, advice, rolling upgrade plan |
+| `app/selfheal.py` | self-heal watchdog, mount units, Repair plan |
 | `app/importer.py` | read-only discovery of an existing swarm (import) |
 | `app/addons.py` | stack files for NPM, Portainer, Dozzle, Uptime Kuma |
 | `app/ssh.py` | paramiko wrapper with host key pinning |

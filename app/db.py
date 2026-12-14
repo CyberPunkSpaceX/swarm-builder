@@ -39,8 +39,13 @@ CREATE TABLE IF NOT EXISTS builds (
     started_at TEXT DEFAULT CURRENT_TIMESTAMP,
     finished_at TEXT,
     status TEXT DEFAULT 'running',          -- running | ok | failed
-    kind TEXT NOT NULL DEFAULT 'build',     -- build | repair
+    kind TEXT NOT NULL DEFAULT 'build',     -- build | repair | upgrade
     log TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS update_checks (
+    client_id INTEGER PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
+    checked_at TEXT,                        -- UTC
+    data_json TEXT DEFAULT '{}'             -- latest update check, see app/updates.py
 );
 """
 

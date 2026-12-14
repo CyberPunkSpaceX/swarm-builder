@@ -169,3 +169,13 @@ td.actions form { display: inline; }
   .top { padding: 10px 16px; }
   table { display: block; overflow-x: auto; }
 }
+
+/* Updates tab */
+table.updates { width: 100%; border-collapse: collapse; margin-top: 12px; }
+table.updates th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+table.updates td { padding: 8px; vertical-align: top; }
+table.updates tr.advice td { padding-top: 0; border-bottom: 1px solid var(--line); }
+table.updates tr.advice ul { margin: 0; padding-left: 18px; }
+table.pkgs td { padding: 2px 8px; }
+.warnt { color: var(--warn); }
+.plan details summary { cursor: pointer; }
